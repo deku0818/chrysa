@@ -1,0 +1,65 @@
+[project]
+name = "chrysa"
+version = "0.0.1"
+description = "Lightweight, extensible Python Agent Runtime kernel"
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "any-llm-sdk[gemini]>=1.59.1",
+    "httpx>=0.28",
+    "jsonschema>=4.26.0",
+    "mcp>=1.24.0,<2",
+    "pydantic>=2.14.4",
+]
+
+[project.optional-dependencies]
+sqlite = [
+    "aiosqlite>=0.22.1",
+]
+postgres = [
+    "psycopg[binary,pool]>=3.3.10",
+]
+encryption = [
+    "pycryptodome>=4.8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["chrysa"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+extend-exclude = ["*.md", "website"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "ASYNC", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["chrysa"]
+combine-as-imports = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+]

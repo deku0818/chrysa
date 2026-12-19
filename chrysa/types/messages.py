@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypeAlias
+
+SYNTHETIC = "synthetic"
+
+
+def new_message_id() -> str:
+    return f"msg_{uuid.uuid4().hex}"
+
+
+@dataclass(frozen=True)
+class TextBlock:
+    text: str
+    type: Literal["text"] = "text"
+
+
+@dataclass(frozen=True)
+class ImageBlock:
+    source_type: Literal["url", "base64"]
+    data: str
+    media_type: str = ""
+    type: Literal["image"] = "image"
+
+
+@dataclass(frozen=True)
+class DocumentBlock:
+    source_type: Literal["url", "base64"]
+    data: str
+    media_type: str = "application/pdf"
+    filename: str = ""
+    type: Literal["document"] = "document"
+
+
+@dataclass(frozen=True)
+class ThinkingBlock:
+    text: str = ""
+    signature: str = ""
+    redacted_data: str = ""
+    type: Literal["thinking"] = "thinking"
+
+
+@dataclass(frozen=True)
+class ServerToolUseBlock:
+    id: str
+    name: str
+    input: dict[str, Any] = field(default_factory=dict)
+    type: Literal["server_tool_use"] = "server_tool_use"
+
+
+@dataclass(frozen=True)
+class ServerToolResultBlock:
+    tool_use_id: str
+    name: str = ""
+    sources: tuple[dict[str, str], ...] = ()
+    raw: dict[str, Any] = field(default_factory=dict)
+    type: Literal["server_tool_result"] = "server_tool_result"
+
+
+ContentBlock: TypeAlias = (
+    TextBlock
+    | ImageBlock
+    | DocumentBlock
+    | ThinkingBlock
+    | ServerToolUseBlock
+    | ServerToolResultBlock
+)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int | None = None
+
+    @property
+    def window_tokens(self) -> int:
+        if self.total_tokens is not None:
+            return self.total_tokens
+        return self.input_tokens + self.output_tokens
+
+
+def _normalize_blocks(
+    content: str | Sequence[ContentBlock],
+) -> tuple[ContentBlock, ...]:
+    if isinstance(content, str):
+        return (TextBlock(content),) if content else ()
+    return tuple(content)
+
+
+@dataclass(frozen=True)
+class UserMessage:
+    content: tuple[ContentBlock, ...] = ()
+    injected: tuple[ContentBlock, ...] = ()
+    id: str = field(default_factory=new_message_id)
+    meta: dict[str, Any] = field(default_factory=dict)
+    role: Literal["user"] = "user"
+
+    @property
+    def wire_content(self) -> tuple[ContentBlock, ...]:
+        return (*self.injected, *self.content)
+
+    @classmethod
+    def from_content(
+        cls,
+        content: str | Sequence[ContentBlock],
+        *,
+        injected: str | Sequence[ContentBlock] = (),
+        meta: dict[str, Any] | None = None,
+    ) -> UserMessage:
+        return cls(
+            content=_normalize_blocks(content),
+            injected=_normalize_blocks(injected),
+            meta=dict(meta or {}),
+        )
+
+    @classmethod
+    def synthetic(cls, text: str, meta: dict[str, Any] | None = None) -> UserMessage:
+        return cls(
+            injected=_normalize_blocks(text),
+            meta={**(meta or {}), SYNTHETIC: True},
+        )
+
+
+@dataclass(frozen=True)
+class AssistantMessage:
+    content: tuple[ContentBlock, ...] = ()
+    tool_calls: tuple[ToolCall, ...] = ()
+    usage: Usage | None = None
+    finish_reason: str = ""
+    origin: tuple[str, ...] = ()
+    provider_extra: dict[str, Any] = field(default_factory=dict)
+    interrupted: bool = False
+    id: str = field(default_factory=new_message_id)
+    meta: dict[str, Any] = field(default_factory=dict)
+    role: Literal["assistant"] = "assistant"
+
+    @classmethod
+    def from_content(
+        cls,
+        content: str | Sequence[ContentBlock],
+        *,
+        tool_calls: Sequence[ToolCall] = (),
+        usage: Usage | None = None,
+        finish_reason: str = "",
+    ) -> AssistantMessage:
+        return cls(
+            content=_normalize_blocks(content),
+            tool_calls=tuple(tool_calls),
+            usage=usage,
+            finish_reason=finish_reason,
+        )
+
+
+@dataclass(frozen=True)
+class ToolResultMessage:
+    tool_call_id: str
+    tool_name: str
+    content: tuple[ContentBlock, ...] = ()
+    is_error: bool = False
+    id: str = field(default_factory=new_message_id)
+    meta: dict[str, Any] = field(default_factory=dict)
+    role: Literal["tool"] = "tool"
+
+    @classmethod
+    def from_content(
+        cls,
+        tool_call_id: str,
+        tool_name: str,
+        content: str | Sequence[ContentBlock],
+        *,
+        is_error: bool = False,
+        meta: dict[str, Any] | None = None,
+    ) -> ToolResultMessage:
+        return cls(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            content=_normalize_blocks(content),
+            is_error=is_error,
+            meta=dict(meta or {}),
+        )
+
+
+Message: TypeAlias = UserMessage | AssistantMessage | ToolResultMessage
+
+
+def is_real_user_turn(message: Message) -> bool:
+    return isinstance(message, UserMessage) and not message.meta.get(SYNTHETIC)
+
+
+def text_content(message: Message) -> str:
+    return "".join(b.text for b in message.content if isinstance(b, TextBlock))
+
+
+def wire_text(message: Message) -> str:
+    blocks = (
+        message.wire_content if isinstance(message, UserMessage) else message.content
+    )
+    return "".join(b.text for b in blocks if isinstance(b, TextBlock))
+
+
+def thinking_content(message: AssistantMessage) -> str:
+    return "".join(
+        b.text for b in message.content if isinstance(b, ThinkingBlock) and b.text
+    )

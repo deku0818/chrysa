@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypeAlias
+
+from chrysa.types.messages import Message
+from chrysa.types.xml import REMINDER_TAG, render_tagged
+
+HookEvent: TypeAlias = Literal[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+]
+
+TOOL_FILTERED_EVENTS: frozenset[HookEvent] = frozenset({"PreToolUse", "PostToolUse"})
+
+
+@dataclass(frozen=True)
+class HookContext:
+    event: HookEvent
+    thread_id: str
+    messages: tuple[Message, ...] = ()
+    payload: dict[str, Any] = field(default_factory=dict)
+    state: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HookBlock:
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class HookAdditionalContext:
+    text: str
+    tag: str | None = REMINDER_TAG
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def render(self) -> str:
+        return render_tagged(self.tag, self.text)
+
+
+HookResult: TypeAlias = HookBlock | HookAdditionalContext | None
