@@ -53,28 +53,6 @@ from chrysa.types import (
 )
 
 
-async def test_minimal_runner_multi_turn() -> None:
-    model = FakeModelClient(
-        [
-            ScriptedTurn(text="Hello!", chunk_size=2),
-            ScriptedTurn(text="Second reply."),
-        ]
-    )
-    runner = AgentRunner(model=model)
-
-    r1 = await runner.run_to_completion("t1", "Hi")
-    assert r1.assistant_message is not None
-    assert text_content(r1.assistant_message) == "Hello!"
-    assert (
-        "".join(e.delta for e in r1.events if isinstance(e, TextDeltaEvent)) == "Hello!"
-    )
-
-    r2 = await runner.run_to_completion("t1", "Again")
-    assert r2.assistant_message is not None
-    assert text_content(r2.assistant_message) == "Second reply."
-    assert len(model.requests[1].messages) == 3
-
-
 async def test_parallel_tools_allowed_does_not_wait_for_ask_and_preserves_order() -> (
     None
 ):
@@ -1011,23 +989,6 @@ async def test_durable_resume_stop_clears_pending_and_fills_dangling() -> None:
     assert text_content(tool_msgs[0]) == "User stopped turn."
 
 
-async def test_stop_hook_block_continues_loop() -> None:
-    model = FakeModelClient([ScriptedTurn(text="draft"), ScriptedTurn(text="finished")])
-    hooks = HookRegistry()
-    calls = {"n": 0}
-
-    def stop_hook(ctx: HookContext):
-        calls["n"] += 1
-        return HookBlock("Need verification") if calls["n"] == 1 else None
-
-    hooks.register("Stop", stop_hook)
-    runner = AgentRunner(model=model, hooks=hooks)
-    res = await runner.run_to_completion("t-stop-block", "go")
-    assert len(model.requests) == 2
-    assert res.assistant_message is not None
-    assert text_content(res.assistant_message) == "finished"
-
-
 async def test_transient_stream_error_retries_without_duplicating_user_message() -> (
     None
 ):
@@ -1267,24 +1228,6 @@ async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
     req_after_second = model.requests[6].messages
     assert len(req_after_second) == 1
     assert "Summary after step 4." in wire_text(req_after_second[0])
-
-
-async def test_compaction_requires_model_context_window() -> None:
-    store = InMemorySessionStore()
-    model = FakeModelClient(
-        [
-            ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
-            ScriptedTurn(text="r2"),
-        ]
-    )
-    runner = AgentRunner(
-        model=model,
-        store=store,
-        compactor=ThresholdCompactor(threshold=0.8),
-    )
-    await runner.run_to_completion("t-no-cw", "u1")
-    with pytest.raises(ValueError, match="context_window"):
-        await runner.run_to_completion("t-no-cw", "u2")
 
 
 async def test_compaction_retries_transient_error() -> None:

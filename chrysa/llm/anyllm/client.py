@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from typing import Any, Literal
 
 from any_llm import AnyLLM
 
 from chrysa.llm.anyllm import completion, messages, responses
 from chrysa.llm.anyllm._shared import WireMode, translate_exception
-from chrysa.llm.anyllm.completion import ReasoningField
+from chrysa.llm.anyllm.completion import CompletionDialect, ReasoningField
 from chrysa.llm.base import (
     BaseModelClient,
     ModelError,
@@ -33,29 +34,28 @@ def _create_client(
     api_base: str | None,
     openai_compatible: bool,
     max_retries: int | None,
-    client_kwargs: dict[str, Any],
+    client_kwargs: Mapping[str, Any] | None,
 ) -> AnyLLM:
+    kwargs = dict(client_kwargs or {})
+    if max_retries is not None:
+        kwargs["max_retries"] = max_retries
     if not openai_compatible:
         return AnyLLM.create(
             provider,
             api_key=api_key,
             api_base=api_base,
             unified_exceptions=True,
-            max_retries=max_retries,
-            **client_kwargs,
+            **kwargs,
         )
     if not api_base:
         raise ValueError("api_base is required when openai_compatible=True")
-    compat_kwargs = dict(client_kwargs)
-    if max_retries is not None:
-        compat_kwargs.setdefault("max_retries", max_retries)
     return AnyLLM.create_openai_compatible(
         name=provider,
         api_base=api_base,
         api_key=api_key,
         allow_env_api_key=False,
         unified_exceptions=True,
-        **compat_kwargs,
+        **kwargs,
     )
 
 
@@ -90,7 +90,7 @@ class AnyLLMClient(BaseModelClient):
         self.api_mode: ApiMode = api_mode
         self._context_window = context_window
         self._mode = _MODES[api_mode]
-        self._reasoning_field: ReasoningField = (
+        resolved_reasoning_field: ReasoningField = (
             reasoning_field
             if reasoning_field is not None
             else (
@@ -99,10 +99,18 @@ class AnyLLMClient(BaseModelClient):
                 else "reasoning"
             )
         )
-        self._require_reasoning_content = require_reasoning_content
+        dialect = CompletionDialect(
+            reasoning_field=resolved_reasoning_field,
+            require_reasoning_content=require_reasoning_content,
+        )
+        self._encode = (
+            partial(completion.encode, dialect=dialect)
+            if api_mode == "completion"
+            else self._mode.encode
+        )
         normalized_base = (api_base or "").rstrip("/")
         self._origin = (
-            tuple(origin)
+            origin
             if origin is not None
             else (provider, normalized_base, api_mode, model)
         )
@@ -115,7 +123,7 @@ class AnyLLMClient(BaseModelClient):
                 api_base=api_base,
                 openai_compatible=openai_compatible,
                 max_retries=max_retries,
-                client_kwargs=dict(client_kwargs or {}),
+                client_kwargs=client_kwargs,
             )
         )
 
@@ -129,16 +137,7 @@ class AnyLLMClient(BaseModelClient):
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         prepared = self.prepare_messages(request.messages)
-        if self.api_mode == "completion":
-            kwargs = completion.encode(
-                self.model,
-                request,
-                prepared,
-                reasoning_field=self._reasoning_field,
-                require_reasoning_content=self._require_reasoning_content,
-            )
-        else:
-            kwargs = self._mode.encode(self.model, request, prepared)
+        kwargs = self._encode(self.model, request, prepared)
         try:
             raw_stream = await self._mode.send(self._client, kwargs)
             async for event in self._mode.decode(raw_stream, self._origin):

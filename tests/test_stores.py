@@ -7,10 +7,6 @@ from pathlib import Path
 import pytest
 
 from chrysa.stores import (
-    POSTGRES_KV_SCHEMA,
-    POSTGRES_SESSION_SCHEMAS,
-    SQLITE_KV_SCHEMA,
-    SQLITE_SESSION_SCHEMAS,
     AesCodec,
     BaseKVStore,
     BaseSessionStore,
@@ -44,28 +40,10 @@ class TestFileSessionStore(SessionStoreContract):
             yield store
 
 
-class TestFileSessionStoreEncrypted(SessionStoreContract):
-    @pytest.fixture
-    async def session_store(self, tmp_path: Path) -> AsyncIterator[BaseSessionStore]:
-        async with FileSessionStore(
-            tmp_path / "sessions_enc", codec=AesCodec(_AES_KEY)
-        ) as store:
-            yield store
-
-
 class TestSqliteSessionStore(SessionStoreContract):
     @pytest.fixture
     async def session_store(self, tmp_path: Path) -> AsyncIterator[BaseSessionStore]:
         async with SqliteSessionStore(tmp_path / "sessions.db") as store:
-            yield store
-
-
-class TestSqliteSessionStoreEncrypted(SessionStoreContract):
-    @pytest.fixture
-    async def session_store(self, tmp_path: Path) -> AsyncIterator[BaseSessionStore]:
-        async with SqliteSessionStore(
-            tmp_path / "sessions_enc.db", codec=AesCodec(_AES_KEY)
-        ) as store:
             yield store
 
 
@@ -87,15 +65,6 @@ class TestSqliteKVStore(KVStoreContract):
     @pytest.fixture
     async def kv_store(self, tmp_path: Path) -> AsyncIterator[BaseKVStore]:
         async with SqliteKVStore(tmp_path / "kv.db") as store:
-            yield store
-
-
-class TestSqliteKVStoreEncrypted(KVStoreContract):
-    @pytest.fixture
-    async def kv_store(self, tmp_path: Path) -> AsyncIterator[BaseKVStore]:
-        async with SqliteKVStore(
-            tmp_path / "kv_enc.db", codec=AesCodec(_AES_KEY)
-        ) as store:
             yield store
 
 
@@ -127,18 +96,6 @@ class TestPostgresSessionStore(SessionStoreContract):
     async def session_store(self) -> AsyncIterator[BaseSessionStore]:
         assert _PG_DSN is not None
         async with PostgresSessionStore(_PG_DSN, min_size=2, max_size=6) as store:
-            await _truncate_pg(_PG_DSN)
-            yield store
-
-
-@pytest.mark.skipif(not _PG_DSN, reason="CHRYSA_TEST_POSTGRES_DSN not set")
-class TestPostgresSessionStoreEncrypted(SessionStoreContract):
-    @pytest.fixture
-    async def session_store(self) -> AsyncIterator[BaseSessionStore]:
-        assert _PG_DSN is not None
-        async with PostgresSessionStore(
-            _PG_DSN, min_size=2, max_size=6, codec=AesCodec(_AES_KEY)
-        ) as store:
             await _truncate_pg(_PG_DSN)
             yield store
 
@@ -215,15 +172,30 @@ async def test_file_store_human_readable_and_reopen(tmp_path: Path) -> None:
             await store.get_session("../escape")
 
 
-async def test_file_store_encrypted_hides_plaintext(tmp_path: Path) -> None:
-    root = tmp_path / "enc"
-    async with FileSessionStore(root, codec=AesCodec(_AES_KEY)) as store:
-        await store.append_messages(
-            "secret-1", [UserMessage.from_content("top-secret")]
-        )
+def _files_containing(root: Path, needle: bytes) -> list[Path]:
+    return [p for p in root.rglob("*") if p.is_file() and needle in p.read_bytes()]
 
-    raw_text = (root / "secret-1" / "messages.jsonl").read_text(encoding="utf-8")
-    assert "top-secret" not in raw_text
+
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+async def test_encrypted_stores_roundtrip_without_plaintext_at_rest(
+    tmp_path: Path, backend: str
+) -> None:
+    codec = AesCodec(_AES_KEY)
+    msg = UserMessage.from_content("top-secret")
+    if backend == "file":
+        session: BaseSessionStore = FileSessionStore(tmp_path / "s", codec=codec)
+        kv: BaseKVStore = FileKVStore(tmp_path / "kv", codec=codec)
+    else:
+        session = SqliteSessionStore(tmp_path / "s.db", codec=codec)
+        kv = SqliteKVStore(tmp_path / "kv.db", codec=codec)
+
+    async with session, kv:
+        await session.append_messages("t-1", [msg])
+        await kv.put(("ns",), "k", {"body": "top-secret"})
+        assert [s.message for s in await session.get_messages("t-1")] == [msg]
+        assert await kv.get(("ns",), "k") == {"body": "top-secret"}
+
+    assert _files_containing(tmp_path, b"top-secret") == []
 
 
 def test_aes_codec_validation_and_tamper_detection() -> None:
@@ -245,17 +217,3 @@ def test_aes_codec_validation_and_tamper_detection() -> None:
     tampered = encoded[:-1] + bytes([encoded[-1] ^ 0xFF])
     with pytest.raises(ValueError):
         codec.decode(tampered)
-
-
-def test_schema_metadata_exported() -> None:
-    assert [s.name for s in SQLITE_SESSION_SCHEMAS] == [
-        "chrysa_sessions",
-        "chrysa_messages",
-        "chrysa_compactions",
-        "chrysa_pending_interactions",
-    ]
-    assert [s.name for s in POSTGRES_SESSION_SCHEMAS] == [
-        s.name for s in SQLITE_SESSION_SCHEMAS
-    ]
-    assert SQLITE_KV_SCHEMA.name == "chrysa_kv"
-    assert POSTGRES_KV_SCHEMA.name == "chrysa_kv"

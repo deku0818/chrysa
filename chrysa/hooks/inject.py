@@ -63,15 +63,13 @@ class ContextInjector:
 
         for provider in self._providers:
             content = await provider.provide(ctx)
-            if not content or not content.strip():
+            if content is None or not content.strip():
                 continue
             digest = _hash_text(content)
             if prev_digest.get(provider.key) == digest:
                 continue
             new_digest[provider.key] = digest
-            rendered = render_tagged(provider.tag, content)
-            if rendered:
-                blocks.append(TextBlock(rendered))
+            blocks.append(TextBlock(render_tagged(provider.tag, content)))
 
         if not blocks and not new_digest:
             return message

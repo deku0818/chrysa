@@ -168,46 +168,30 @@ def _finished_call(item: Any, pending: PendingCall) -> ToolCall:
 def _action_query(action: Any) -> str:
     if action is None:
         return ""
-    if query := getattr(action, "query", None) or (
-        action.get("query") if isinstance(action, dict) else None
-    ):
+    if query := getattr(action, "query", None):
         return str(query)
-    queries = getattr(action, "queries", None) or (
-        action.get("queries") if isinstance(action, dict) else None
-    )
-    if queries:
+    if queries := getattr(action, "queries", None):
         return ", ".join(str(q) for q in queries if q)
-    url = getattr(action, "url", None) or (
-        action.get("url") if isinstance(action, dict) else None
-    )
-    return str(url or "")
+    return str(getattr(action, "url", None) or "")
 
 
 def _search_item_sources(item: Any) -> tuple[dict[str, str], ...]:
     raw_items: list[Any] = []
-    results = getattr(item, "results", None)
-    if results:
+    if results := getattr(item, "results", None):
         raw_items.extend(results)
     action = getattr(item, "action", None)
-    action_sources = (
-        action.get("sources")
-        if isinstance(action, dict)
-        else getattr(action, "sources", None)
-    )
-    if action_sources:
+    if action_sources := getattr(action, "sources", None):
         raw_items.extend(action_sources)
     return extract_sources(raw_items)
 
 
 def _message_citations(item: Any) -> tuple[dict[str, str], ...]:
-    citations: list[Any] = []
-    for part in getattr(item, "content", None) or ():
-        for ann in getattr(part, "annotations", None) or ():
-            atype = (
-                ann.get("type") if isinstance(ann, dict) else getattr(ann, "type", None)
-            )
-            if atype == "url_citation":
-                citations.append(ann)
+    citations = [
+        ann
+        for part in getattr(item, "content", None) or ()
+        for ann in getattr(part, "annotations", None) or ()
+        if getattr(ann, "type", None) == "url_citation"
+    ]
     return extract_sources(citations)
 
 
@@ -215,14 +199,12 @@ def _reasoning_item_dict(item: Any) -> dict[str, Any] | None:
     raw = (
         item.model_dump(exclude_none=True)
         if hasattr(item, "model_dump")
-        else (dict(item) if isinstance(item, dict) else None)
-    )
-    if raw is None:
-        raw = {
+        else {
             k: getattr(item, k)
             for k in ("id", "type", "summary", "encrypted_content")
             if getattr(item, k, None) is not None
         }
+    )
     if not raw.get("encrypted_content") and not raw.get("summary"):
         return None
     out: dict[str, Any] = {"type": "reasoning", "summary": raw.get("summary") or []}
@@ -231,6 +213,15 @@ def _reasoning_item_dict(item: Any) -> dict[str, Any] | None:
     if raw.get("encrypted_content"):
         out["encrypted_content"] = raw["encrypted_content"]
     return out
+
+
+def _search_result(
+    call_id: str, sources: tuple[dict[str, str], ...]
+) -> tuple[ServerToolResultBlock, SearchEndEvent]:
+    return (
+        ServerToolResultBlock(tool_use_id=call_id, name="web_search", sources=sources),
+        SearchEndEvent(call_id=call_id, sources=sources),
+    )
 
 
 async def decode(
@@ -283,11 +274,7 @@ async def decode(
                 )
         elif etype == "response.output_item.done":
             item = getattr(ev, "item", None)
-            itype = (
-                item.get("type", "")
-                if isinstance(item, dict)
-                else getattr(item, "type", "")
-            )
+            itype = getattr(item, "type", "")
             if itype == "function_call":
                 item_id = str(getattr(item, "id", "") or "")
                 call = pending.pop(item_id, None) or PendingCall(id=item_id)
@@ -304,12 +291,9 @@ async def decode(
                 )
                 sources = _search_item_sources(item)
                 if sources:
-                    server_blocks.append(
-                        ServerToolResultBlock(
-                            tool_use_id=call_id, name="web_search", sources=sources
-                        )
-                    )
-                    yield SearchEndEvent(call_id=call_id, sources=sources)
+                    block, end = _search_result(call_id, sources)
+                    server_blocks.append(block)
+                    yield end
                 else:
                     pending_search_ids.append(call_id)
             elif itype == "reasoning":
@@ -318,12 +302,9 @@ async def decode(
             elif itype == "message" and pending_search_ids:
                 sources = _message_citations(item)
                 for cid in pending_search_ids:
-                    server_blocks.append(
-                        ServerToolResultBlock(
-                            tool_use_id=cid, name="web_search", sources=sources
-                        )
-                    )
-                    yield SearchEndEvent(call_id=cid, sources=sources)
+                    block, end = _search_result(cid, sources)
+                    server_blocks.append(block)
+                    yield end
                 pending_search_ids.clear()
         elif etype in ("response.completed", "response.incomplete"):
             if etype == "response.incomplete":
@@ -336,10 +317,9 @@ async def decode(
                 yield UsageEvent(usage=usage)
 
     for cid in pending_search_ids:
-        server_blocks.append(
-            ServerToolResultBlock(tool_use_id=cid, name="web_search", sources=())
-        )
-        yield SearchEndEvent(call_id=cid, sources=())
+        block, end = _search_result(cid, ())
+        server_blocks.append(block)
+        yield end
 
     blocks: list[ContentBlock] = []
     if thinking_parts:

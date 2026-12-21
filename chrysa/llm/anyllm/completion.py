@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from any_llm import AnyLLM
@@ -68,6 +69,15 @@ def _content(blocks: Sequence[ContentBlock]) -> str | list[dict[str, Any]]:
 
 ReasoningField = Literal["reasoning", "reasoning_content"]
 
+
+@dataclass(frozen=True)
+class CompletionDialect:
+    reasoning_field: ReasoningField = "reasoning"
+    require_reasoning_content: bool = False
+
+
+DEFAULT_DIALECT = CompletionDialect()
+
 _DETAIL_TEXT_FIELDS = {
     "reasoning.text": "text",
     "reasoning.summary": "summary",
@@ -77,33 +87,32 @@ _DETAIL_IDENTITY = ("id", "index", "format", "signature")
 
 
 def _merge_reasoning_details(
-    batches: Sequence[Sequence[dict[str, Any]]],
+    items: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
-    for batch in batches:
-        for item in batch:
-            prev = merged[-1] if merged else {}
-            field_name = _DETAIL_TEXT_FIELDS.get(str(item.get("type") or ""))
-            conflict = any(
-                prev.get(k) not in (None, "")
-                and item.get(k) not in (None, "")
-                and prev[k] != item[k]
-                for k in _DETAIL_IDENTITY
+    for item in items:
+        prev = merged[-1] if merged else {}
+        field_name = _DETAIL_TEXT_FIELDS.get(str(item.get("type") or ""))
+        conflict = any(
+            prev.get(k) not in (None, "")
+            and item.get(k) not in (None, "")
+            and prev[k] != item[k]
+            for k in _DETAIL_IDENTITY
+        )
+        if not field_name or prev.get("type") != item.get("type") or conflict:
+            merged.append(deepcopy(item))
+            continue
+        combined = str(prev.get(field_name) or "") + str(item.get(field_name) or "")
+        prev.update(
+            deepcopy(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in _DETAIL_IDENTITY or v not in (None, "")
+                }
             )
-            if not field_name or prev.get("type") != item.get("type") or conflict:
-                merged.append(deepcopy(item))
-                continue
-            combined = str(prev.get(field_name) or "") + str(item.get(field_name) or "")
-            prev.update(
-                deepcopy(
-                    {
-                        k: v
-                        for k, v in item.items()
-                        if k not in _DETAIL_IDENTITY or v not in (None, "")
-                    }
-                )
-            )
-            prev[field_name] = combined
+        )
+        prev[field_name] = combined
     return [
         {k: v for k, v in item.items() if k != "index"}
         if item.get("type") in {"summary", "encrypted"}
@@ -123,32 +132,35 @@ def _detail_thinking_text(items: Sequence[dict[str, Any]]) -> str:
 
 def _assistant_entry(
     msg: AssistantMessage,
-    *,
-    reasoning_field: ReasoningField = "reasoning",
-    require_reasoning_content: bool = False,
-) -> dict[str, Any]:
+    dialect: CompletionDialect,
+) -> dict[str, Any] | None:
     text_parts = [b.text for b in msg.content if isinstance(b, TextBlock)]
     thinking_blocks = [b for b in msg.content if isinstance(b, ThinkingBlock)]
+    extra = deepcopy(msg.provider_extra)
+    details = extra.pop("reasoning_details", None)
+    has_details = isinstance(details, list) and bool(details)
+    reasoning_text = "".join(b.text for b in thinking_blocks if b.text)
+    needs_placeholder_reasoning = (
+        not reasoning_text
+        and dialect.require_reasoning_content
+        and bool(msg.tool_calls)
+        and not has_details
+    )
+    if not (text_parts or msg.tool_calls or has_details or reasoning_text):
+        return None
+
     entry: dict[str, Any] = {
         "role": "assistant",
         "content": "".join(text_parts) if text_parts else None,
     }
-    extra = deepcopy(msg.provider_extra)
-    details = extra.pop("reasoning_details", None)
-    if isinstance(details, list) and details:
+    if has_details:
         entry["reasoning_details"] = details
-
-    reasoning_text = "".join(b.text for b in thinking_blocks if b.text)
     if reasoning_text:
-        if reasoning_field == "reasoning_content":
+        if dialect.reasoning_field == "reasoning_content":
             entry["reasoning_content"] = reasoning_text
         else:
             entry["reasoning"] = {"content": reasoning_text}
-    elif (
-        require_reasoning_content
-        and msg.tool_calls
-        and "reasoning_details" not in entry
-    ):
+    elif needs_placeholder_reasoning:
         entry["reasoning_content"] = " "
 
     sig = next((b.signature for b in thinking_blocks if b.signature), "")
@@ -174,18 +186,12 @@ def _tool_call_entry(tc: ToolCall) -> dict[str, Any]:
 
 def _message_entry(
     msg: Message,
-    *,
-    reasoning_field: ReasoningField = "reasoning",
-    require_reasoning_content: bool = False,
-) -> dict[str, Any]:
+    dialect: CompletionDialect,
+) -> dict[str, Any] | None:
     if isinstance(msg, UserMessage):
         return {"role": "user", "content": _content(msg.wire_content)}
     if isinstance(msg, AssistantMessage):
-        return _assistant_entry(
-            msg,
-            reasoning_field=reasoning_field,
-            require_reasoning_content=require_reasoning_content,
-        )
+        return _assistant_entry(msg, dialect)
     return {
         "role": "tool",
         "tool_call_id": msg.tool_call_id,
@@ -193,33 +199,16 @@ def _message_entry(
     }
 
 
-def _is_empty_assistant(entry: dict[str, Any]) -> bool:
-    return (
-        entry.get("role") == "assistant"
-        and entry.get("content") is None
-        and "tool_calls" not in entry
-        and "reasoning" not in entry
-        and "reasoning_content" not in entry
-        and "reasoning_details" not in entry
-    )
-
-
 def _messages(
     request: ModelRequest,
     messages: Sequence[Message],
-    *,
-    reasoning_field: ReasoningField = "reasoning",
-    require_reasoning_content: bool = False,
+    dialect: CompletionDialect,
 ) -> WireMessages:
     system = system_content(request)
     wire: WireMessages = [{"role": "system", "content": system}] if system else []
     for m in messages:
-        entry = _message_entry(
-            m,
-            reasoning_field=reasoning_field,
-            require_reasoning_content=require_reasoning_content,
-        )
-        if not _is_empty_assistant(entry):
+        entry = _message_entry(m, dialect)
+        if entry is not None:
             wire.append(entry)
     apply_tail_cache_control(wire, request.cache_control)
     return wire
@@ -241,20 +230,14 @@ def encode(
     request: ModelRequest,
     messages: Sequence[Message],
     *,
-    reasoning_field: ReasoningField = "reasoning",
-    require_reasoning_content: bool = False,
+    dialect: CompletionDialect = DEFAULT_DIALECT,
 ) -> dict[str, Any]:
     options = request_options(request)
     if request.reasoning_effort is not None:
         options["reasoning_effort"] = request.reasoning_effort
     return dict(
         model=model,
-        messages=_messages(
-            request,
-            messages,
-            reasoning_field=reasoning_field,
-            require_reasoning_content=require_reasoning_content,
-        ),
+        messages=_messages(request, messages, dialect),
         tools=tools_wire(request, _tool),
         tool_choice=request.tool_choice,
         max_tokens=request.max_tokens,
@@ -306,8 +289,9 @@ async def decode(
 ) -> AsyncIterator[ModelStreamEvent]:
     text_parts: list[str] = []
     thinking_parts: list[str] = []
-    detail_batches: list[list[dict[str, Any]]] = []
+    detail_items: list[dict[str, Any]] = []
     calls: dict[int, PendingCall] = {}
+    id_to_idx: dict[str, int] = {}
     provider_extra: dict[str, Any] = {}
     server_blocks: list[ContentBlock] = []
     finish_reason = ""
@@ -339,7 +323,7 @@ async def decode(
         if isinstance(raw_details, list):
             dicts = [item for item in raw_details if isinstance(item, dict)]
             if dicts:
-                detail_batches.append(dicts)
+                detail_items.extend(dicts)
                 if not r_text and (detail_text := _detail_thinking_text(dicts)):
                     thinking_parts.append(detail_text)
                     yield ThinkingDeltaEvent(delta=detail_text)
@@ -363,13 +347,13 @@ async def decode(
             if raw_idx is not None:
                 idx = int(raw_idx)
             elif raw_id:
-                existing = next((k for k, v in calls.items() if v.id == raw_id), None)
-                idx = existing if existing is not None else (max(calls, default=-1) + 1)
+                idx = id_to_idx.get(raw_id, max(calls, default=-1) + 1)
             else:
                 idx = max(calls, default=0)
             call = calls.setdefault(idx, PendingCall())
             if raw_id:
                 call.id = raw_id
+                id_to_idx[raw_id] = idx
             fn = getattr(tc_delta, "function", None)
             if fn is not None:
                 if getattr(fn, "name", None):
@@ -386,8 +370,8 @@ async def decode(
             if isinstance(tc_extra, dict) and tc_extra:
                 merge_extra(call.extra, tc_extra)
 
-    if detail_batches:
-        provider_extra["reasoning_details"] = _merge_reasoning_details(detail_batches)
+    if detail_items:
+        provider_extra["reasoning_details"] = _merge_reasoning_details(detail_items)
 
     blocks: list[ContentBlock] = []
     anthropic_extra = provider_extra.get("anthropic")

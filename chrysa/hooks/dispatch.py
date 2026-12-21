@@ -90,11 +90,8 @@ class ShellHook:
             return await asyncio.create_subprocess_shell(self.command, **pipes)
         return await asyncio.create_subprocess_exec(*self.command, **pipes)
 
-    def build_input(self, ctx: HookContext) -> dict[str, Any]:
-        return _build_wire_input(ctx)
-
     async def execute(self, ctx: HookContext) -> HookResult:
-        payload_bytes = json.dumps(self.build_input(ctx), ensure_ascii=False).encode(
+        payload_bytes = json.dumps(_build_wire_input(ctx), ensure_ascii=False).encode(
             "utf-8"
         )
         proc = await self._spawn()

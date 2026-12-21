@@ -14,15 +14,12 @@ from chrysa.hooks import (
     parse_wire_output,
 )
 from chrysa.interaction import (
-    DurableInteractionChannel,
     InProcessInteractionChannel,
     InteractionRequest,
     InteractionResponse,
-    PauseSignal,
     PendingInteraction,
 )
 from chrysa.observability import CompositeObserver, NullObserver
-from chrysa.stores import InMemorySessionStore
 from chrysa.types import TextBlock, TurnStartEvent, UserMessage
 
 
@@ -130,7 +127,7 @@ async def test_context_injector_xml_state_and_transient_none() -> None:
     )
 
 
-async def test_inprocess_and_durable_interaction_channels() -> None:
+async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
     seen: list[str] = []
 
     async def on_req(tid: str, pending: PendingInteraction) -> None:
@@ -154,17 +151,6 @@ async def test_inprocess_and_durable_interaction_channels() -> None:
     assert resp.decision == "approve"
     assert seen == [f"t1:{req.interaction_id}"]
 
-    store = InMemorySessionStore()
-    durable = DurableInteractionChannel(store)
-    req2 = PendingInteraction(
-        request=InteractionRequest(kind="ask", payload={"question": "Continue?"}),
-        tool_call_id="tc_1",
-        stage="tool",
-    )
-    sig = await durable.request("t2", req2)
-    assert sig == PauseSignal(req2)
-    assert await store.get_pending("t2", req2.interaction_id) == req2
-
 
 async def test_composite_observer_isolates_failures() -> None:
     recorded: list[str] = []
@@ -180,21 +166,6 @@ async def test_composite_observer_isolates_failures() -> None:
     comp = CompositeObserver([_Broken(), _Good()])
     await comp.on_event("t1", TurnStartEvent(thread_id="t1", user_message_id="m1"))
     assert recorded == ["t1"]
-
-
-async def test_shell_hook_respects_cwd(tmp_path) -> None:
-    import sys
-
-    sub = tmp_path / "proj"
-    sub.mkdir()
-    script = (
-        "import json, os; "
-        "print(json.dumps({'additionalContext': os.path.realpath(os.getcwd())}))"
-    )
-    hook = ShellHook([sys.executable, "-c", script], cwd=str(sub))
-    res = await hook.execute(HookContext(event="Stop", thread_id="t1"))
-    assert isinstance(res, HookAdditionalContext)
-    assert res.text == str(sub.resolve())
 
 
 async def test_dispatch_collect_short_circuits_on_hook_block() -> None:

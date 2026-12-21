@@ -168,10 +168,7 @@ class ThresholdCompactor(BaseCompactor):
         if not active.tail:
             return None
 
-        work: list[Message] = [
-            *([active.compaction.message] if active.compaction is not None else []),
-            *(item.message for item in active.tail),
-        ]
+        work = active_messages(active)
         prompt_msg = UserMessage.from_content(self.compact_prompt)
         media_stripped = False
 

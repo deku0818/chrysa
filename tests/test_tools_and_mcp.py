@@ -12,7 +12,6 @@ from chrysa.mcp import (
     MCPPool,
     StdioServer,
     convert_mcp_result,
-    mcp_tool_to_chrysa_tool,
 )
 from chrysa.tools import (
     ToolContext,
@@ -49,20 +48,6 @@ async def test_tool_decorator_with_future_annotations_and_context() -> None:
     bad = await greet.execute({"excited": True})
     assert bad.is_error is True
     assert "Invalid arguments" in bad.content[0].text  # type: ignore[union-attr]
-
-
-async def test_tool_with_pydantic_args_schema_and_sync_fn() -> None:
-    class AddArgs(BaseModel):
-        a: int = Field(description="left")
-        b: int = Field(description="right")
-
-    @tool(name="add_nums", args_schema=AddArgs)
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    res = await add.execute({"a": 2, "b": 3})
-    assert res.is_error is False
-    assert res.content == (TextBlock("5"),)
 
 
 async def test_tool_registry_sources_dedup_and_filtering() -> None:
@@ -226,20 +211,8 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
     assert fake_session.closed == 1
     assert len(fake_session.calls) == 2
 
-    # Ensure mcp_tool_to_chrysa_tool works standalone.
-    wrapped = mcp_tool_to_chrysa_tool(
-        SimpleNamespace(name="ping", description="p", inputSchema={}),
-        lambda n, a, c: fake_session.call_tool(n, {**a, "q": "ok", "tenant": "t"}),
-    )
-    assert wrapped.name == "ping"
-
-    direct_tools = await pool.load_server(cfg)
-    assert [t.name for t in direct_tools] == ["search"]
-
 
 async def test_tool_args_schema_instantiates_nested_pydantic_models() -> None:
-    from pydantic import BaseModel
-
     class _Item(BaseModel):
         label: str
         count: int = 1

@@ -903,12 +903,12 @@ async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:
     async def raw_events():
         yield SimpleNamespace(
             type="response.output_item.done",
-            item={
-                "type": "reasoning",
-                "id": "rs_1",
-                "summary": [{"type": "summary_text", "text": "thought"}],
-                "encrypted_content": "enc_xyz",
-            },
+            item=SimpleNamespace(
+                type="reasoning",
+                id="rs_1",
+                summary=[{"type": "summary_text", "text": "thought"}],
+                encrypted_content="enc_xyz",
+            ),
         )
         yield SimpleNamespace(type="response.output_text.delta", delta="done")
         yield SimpleNamespace(

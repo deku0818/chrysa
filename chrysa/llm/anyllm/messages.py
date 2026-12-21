@@ -165,6 +165,14 @@ async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
     return await client.amessages(**kwargs)
 
 
+_USAGE_FIELDS = (
+    ("input_tokens", "raw_input"),
+    ("output_tokens", "output"),
+    ("cache_read_input_tokens", "cache_read"),
+    ("cache_creation_input_tokens", "cache_write"),
+)
+
+
 @dataclass
 class _AnthropicUsage:
     raw_input: int = 0
@@ -177,14 +185,9 @@ class _AnthropicUsage:
         if raw is None:
             return
         self.seen = True
-        if (v := getattr(raw, "input_tokens", None)) is not None:
-            self.raw_input = int(v)
-        if (v := getattr(raw, "output_tokens", None)) is not None:
-            self.output = int(v)
-        if (v := getattr(raw, "cache_read_input_tokens", None)) is not None:
-            self.cache_read = int(v)
-        if (v := getattr(raw, "cache_creation_input_tokens", None)) is not None:
-            self.cache_write = int(v)
+        for raw_key, attr in _USAGE_FIELDS:
+            if (v := getattr(raw, raw_key, None)) is not None:
+                setattr(self, attr, int(v))
 
     def to_usage(self) -> Usage:
         # Anthropic reports cache read/write tokens separately from input_tokens;

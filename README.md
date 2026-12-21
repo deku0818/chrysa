@@ -1,6 +1,14 @@
-# Chrysa
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img src="assets/logo-light.svg" alt="Chrysa Logo" width="72" height="72">
+  </picture>
+</p>
 
-轻量、可扩展的 Python（`>=3.11`）Agent Runtime 内核。
+<h1 align="center">Chrysa</h1>
+
+<p align="center">轻量、可扩展的 Agent Runtime 内核。</p>
 
 ## 安装
 
@@ -35,16 +43,6 @@ async def main() -> None:
         print(result.assistant_message)
 
 asyncio.run(main())
-```
-
-## 文档网站
-
-面向使用者的完整文档位于 [`website/`](website/)（基于 Fumadocs + Next.js）：
-
-```bash
-cd website
-npm install
-npm run dev
 ```
 
 ## 本地开发与验证

@@ -84,17 +84,13 @@ def translate_exception(exc: Exception) -> ModelError:
         return AuthenticationError(str(exc), code="authentication")
     if _is_transient_transport(exc):
         return TransientModelError(str(exc), code=type(exc).__name__)
-    if isinstance(exc, AnyLLMError):
-        msg = str(exc)
-        low = msg.lower()
-        if (
-            "prompt is too long" in low
-            or "context length" in low
-            or "maximum context" in low
-        ):
-            return PromptTooLongError(msg, code="context_length_exceeded")
-        return ModelError(msg, code=type(exc).__name__)
-    return ModelError(str(exc), code=type(exc).__name__)
+    msg = str(exc)
+    if isinstance(exc, AnyLLMError) and any(
+        needle in msg.lower()
+        for needle in ("prompt is too long", "context length", "maximum context")
+    ):
+        return PromptTooLongError(msg, code="context_length_exceeded")
+    return ModelError(msg, code=type(exc).__name__)
 
 
 def extract_usage(raw_usage: Any) -> Usage:
@@ -223,10 +219,10 @@ def extract_sources(items: Any) -> tuple[dict[str, str], ...]:
     seen: set[str] = set()
     sources: list[dict[str, str]] = []
     for item in items:
-        url = item.get("url") if isinstance(item, dict) else getattr(item, "url", None)
-        if not url:
-            continue
-        url_str = str(url).strip()
+        raw_url = (
+            item.get("url") if isinstance(item, dict) else getattr(item, "url", None)
+        )
+        url_str = str(raw_url or "").strip()
         if not url_str or url_str in seen:
             continue
         seen.add(url_str)

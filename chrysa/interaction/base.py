@@ -45,8 +45,6 @@ class AllowAllAuthorizer:
 class InteractionChannel(ABC):
     """Standard abstract base class for suspending execution on external input."""
 
-    supports_approval: bool = True
-
     @abstractmethod
     async def request(
         self, thread_id: str, pending: PendingInteraction

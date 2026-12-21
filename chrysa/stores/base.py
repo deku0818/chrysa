@@ -9,7 +9,7 @@ from typing import Any, Self, TypeVar
 
 from chrysa.stores.codec import JsonCodec, PayloadCodec
 from chrysa.types.interaction import PendingInteraction
-from chrysa.types.messages import Message
+from chrysa.types.messages import Message, UserMessage
 from chrysa.types.serde import from_data, to_data
 
 T = TypeVar("T")
@@ -39,7 +39,7 @@ class StoredMessage:
 @dataclass(frozen=True)
 class CompactionRecord:
     up_to_seq: int
-    message: Message
+    message: UserMessage
     id: str = field(default_factory=new_compaction_id)
     created_at: float = field(default_factory=time.time)
 
