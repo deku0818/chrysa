@@ -31,7 +31,7 @@ async def test_tool_decorator_with_future_annotations_and_context() -> None:
         Greet a user by name.
         """
         suffix = "!" if excited else "."
-        return f"Hello {name} ({ctx.thread_id}){suffix}"
+        return f"Hello {name} ({ctx.session_id}){suffix}"
 
     assert greet.name == "greet"
     assert greet.description == "Greet a user by name."
@@ -40,7 +40,7 @@ async def test_tool_decorator_with_future_annotations_and_context() -> None:
 
     res = await greet.execute(
         {"name": "Ada", "excited": True},
-        ToolContext(thread_id="t-1", tool_call_id="c-1"),
+        ToolContext(session_id="t-1", tool_call_id="c-1"),
     )
     assert res.is_error is False
     assert res.content == (TextBlock("Hello Ada (t-1)!"),)

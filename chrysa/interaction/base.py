@@ -47,5 +47,5 @@ class InteractionChannel(ABC):
 
     @abstractmethod
     async def request(
-        self, thread_id: str, pending: PendingInteraction
+        self, session_id: str, pending: PendingInteraction
     ) -> InteractionResponse | PauseSignal: ...

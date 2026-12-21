@@ -24,7 +24,7 @@ InteractionRequester = Callable[
 
 @dataclass(frozen=True)
 class ToolContext:
-    thread_id: str = ""
+    session_id: str = ""
     tool_call_id: str = ""
     tool_args: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)

@@ -59,7 +59,7 @@ class SessionStoreContract:
 
         await session_store.upsert_session(
             SessionRecord(
-                thread_id="t-1",
+                session_id="t-1",
                 workspace="/repo/a",
                 created_at=100.0,
                 updated_at=100.0,
@@ -68,7 +68,7 @@ class SessionStoreContract:
         )
         await session_store.upsert_session(
             SessionRecord(
-                thread_id="t-2",
+                session_id="t-2",
                 workspace="/repo/b",
                 created_at=101.0,
                 updated_at=200.0,
@@ -77,7 +77,7 @@ class SessionStoreContract:
         )
         await session_store.upsert_session(
             SessionRecord(
-                thread_id="t-3",
+                session_id="t-3",
                 workspace="/repo/a",
                 created_at=102.0,
                 updated_at=300.0,
@@ -91,13 +91,13 @@ class SessionStoreContract:
         assert rec.meta == {"title": "First"}
 
         all_sessions = await session_store.list_sessions()
-        assert [s.thread_id for s in all_sessions] == ["t-3", "t-2", "t-1"]
+        assert [s.session_id for s in all_sessions] == ["t-3", "t-2", "t-1"]
 
         repo_a = await session_store.list_sessions(workspace="/repo/a")
-        assert [s.thread_id for s in repo_a] == ["t-3", "t-1"]
+        assert [s.session_id for s in repo_a] == ["t-3", "t-1"]
 
         paged = await session_store.list_sessions(limit=2, offset=1)
-        assert [s.thread_id for s in paged] == ["t-2", "t-1"]
+        assert [s.session_id for s in paged] == ["t-2", "t-1"]
 
         assert await session_store.delete_session("t-2") is True
         assert await session_store.get_session("t-2") is None
@@ -245,7 +245,7 @@ class SessionStoreContract:
         )
 
         forked = await session_store.fork("t-src", "t-branch", up_to_seq=3)
-        assert forked.thread_id == "t-branch"
+        assert forked.session_id == "t-branch"
         assert forked.workspace == "/proj"
         assert forked.message_count == 3
 

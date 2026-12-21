@@ -32,12 +32,12 @@ class InMemorySessionStore(BaseSessionStore):
     def _decode_message(self, raw: bytes) -> StoredMessage:
         return decode_record(self.codec, StoredMessage, raw)
 
-    async def get_session(self, thread_id: str) -> SessionRecord | None:
-        raw = self._sessions.get(thread_id)
+    async def get_session(self, session_id: str) -> SessionRecord | None:
+        raw = self._sessions.get(session_id)
         return decode_record(self.codec, SessionRecord, raw) if raw else None
 
     async def upsert_session(self, record: SessionRecord) -> None:
-        self._sessions[record.thread_id] = encode_record(self.codec, record)
+        self._sessions[record.session_id] = encode_record(self.codec, record)
 
     async def list_sessions(
         self,
@@ -52,27 +52,27 @@ class InMemorySessionStore(BaseSessionStore):
         ]
         if workspace is not None:
             items = [s for s in items if s.workspace == workspace]
-        items.sort(key=lambda s: (s.updated_at, s.thread_id), reverse=True)
+        items.sort(key=lambda s: (s.updated_at, s.session_id), reverse=True)
         return items[offset : offset + limit]
 
-    async def delete_session(self, thread_id: str) -> bool:
-        self._messages.pop(thread_id, None)
-        self._compactions.pop(thread_id, None)
-        self._pending.pop(thread_id, None)
-        return self._sessions.pop(thread_id, None) is not None
+    async def delete_session(self, session_id: str) -> bool:
+        self._messages.pop(session_id, None)
+        self._compactions.pop(session_id, None)
+        self._pending.pop(session_id, None)
+        return self._sessions.pop(session_id, None) is not None
 
     async def append_messages(
         self,
-        thread_id: str,
+        session_id: str,
         messages: Sequence[Message],
         *,
         workspace: str | None = None,
     ) -> list[StoredMessage]:
         now = time.time()
-        session = await self.get_session(thread_id) or SessionRecord(
-            thread_id=thread_id, created_at=now
+        session = await self.get_session(session_id) or SessionRecord(
+            session_id=session_id, created_at=now
         )
-        bucket = self._messages.setdefault(thread_id, [])
+        bucket = self._messages.setdefault(session_id, [])
         next_seq = bucket[-1][0] + 1 if bucket else 1
         appended = [
             StoredMessage(seq=next_seq + i, message=msg, created_at=now)
@@ -91,7 +91,7 @@ class InMemorySessionStore(BaseSessionStore):
 
     async def get_messages(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         after_seq: int = 0,
         before_seq: int | None = None,
@@ -100,19 +100,19 @@ class InMemorySessionStore(BaseSessionStore):
     ) -> list[StoredMessage]:
         rows = [
             raw
-            for seq, raw in self._messages.get(thread_id, [])
+            for seq, raw in self._messages.get(session_id, [])
             if seq > after_seq and (before_seq is None or seq < before_seq)
         ]
         if reverse:
             rows.reverse()
         return [self._decode_message(raw) for raw in rows[:limit]]
 
-    async def delete_messages_after(self, thread_id: str, seq: int) -> int:
-        rows = self._messages.get(thread_id, [])
+    async def delete_messages_after(self, session_id: str, seq: int) -> int:
+        rows = self._messages.get(session_id, [])
         kept = [row for row in rows if row[0] <= seq]
         deleted = len(rows) - len(kept)
-        self._messages[thread_id] = kept
-        session = await self.get_session(thread_id)
+        self._messages[session_id] = kept
+        session = await self.get_session(session_id)
         if deleted and session is not None:
             await self.upsert_session(
                 replace(session, updated_at=time.time(), message_count=len(kept))
@@ -120,60 +120,60 @@ class InMemorySessionStore(BaseSessionStore):
         return deleted
 
     async def save_compaction(
-        self, thread_id: str, compaction: CompactionRecord
+        self, session_id: str, compaction: CompactionRecord
     ) -> None:
         bucket = [
             item
-            for item in self._compactions.get(thread_id, [])
+            for item in self._compactions.get(session_id, [])
             if item[0] != compaction.id
         ]
         bucket.append(
             (compaction.id, compaction.up_to_seq, encode_record(self.codec, compaction))
         )
         bucket.sort(key=lambda item: item[1])
-        self._compactions[thread_id] = bucket
+        self._compactions[session_id] = bucket
 
-    async def get_latest_compaction(self, thread_id: str) -> CompactionRecord | None:
-        bucket = self._compactions.get(thread_id)
+    async def get_latest_compaction(self, session_id: str) -> CompactionRecord | None:
+        bucket = self._compactions.get(session_id)
         if not bucket:
             return None
         return decode_record(self.codec, CompactionRecord, bucket[-1][2])
 
-    async def list_compactions(self, thread_id: str) -> list[CompactionRecord]:
+    async def list_compactions(self, session_id: str) -> list[CompactionRecord]:
         return [
             decode_record(self.codec, CompactionRecord, raw)
-            for _, _, raw in self._compactions.get(thread_id, [])
+            for _, _, raw in self._compactions.get(session_id, [])
         ]
 
-    async def delete_compactions_after(self, thread_id: str, seq: int) -> int:
-        bucket = self._compactions.get(thread_id, [])
+    async def delete_compactions_after(self, session_id: str, seq: int) -> int:
+        bucket = self._compactions.get(session_id, [])
         kept = [item for item in bucket if item[1] <= seq]
-        self._compactions[thread_id] = kept
+        self._compactions[session_id] = kept
         return len(bucket) - len(kept)
 
-    async def save_pending(self, thread_id: str, pending: PendingInteraction) -> None:
-        self._pending.setdefault(thread_id, {})[pending.interaction_id] = encode_record(
-            self.codec, pending
+    async def save_pending(self, session_id: str, pending: PendingInteraction) -> None:
+        self._pending.setdefault(session_id, {})[pending.interaction_id] = (
+            encode_record(self.codec, pending)
         )
 
     async def get_pending(
-        self, thread_id: str, interaction_id: str
+        self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None:
-        raw = self._pending.get(thread_id, {}).get(interaction_id)
+        raw = self._pending.get(session_id, {}).get(interaction_id)
         return decode_record(self.codec, PendingInteraction, raw) if raw else None
 
-    async def list_pending(self, thread_id: str) -> list[PendingInteraction]:
+    async def list_pending(self, session_id: str) -> list[PendingInteraction]:
         return [
             decode_record(self.codec, PendingInteraction, raw)
-            for raw in self._pending.get(thread_id, {}).values()
+            for raw in self._pending.get(session_id, {}).values()
         ]
 
     async def clear_pending(
-        self, thread_id: str, interaction_id: str | None = None
+        self, session_id: str, interaction_id: str | None = None
     ) -> bool:
-        bucket = self._pending.get(thread_id, {})
+        bucket = self._pending.get(session_id, {})
         if interaction_id is None:
-            self._pending.pop(thread_id, None)
+            self._pending.pop(session_id, None)
             return bool(bucket)
         return bucket.pop(interaction_id, None) is not None
 

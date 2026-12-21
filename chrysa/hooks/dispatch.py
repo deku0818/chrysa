@@ -38,7 +38,7 @@ def _build_wire_input(ctx: HookContext, *, tail_limit: int = 10) -> dict[str, An
     return {
         "version": HOOK_PROTOCOL_VERSION,
         "event": ctx.event,
-        "thread_id": ctx.thread_id,
+        "session_id": ctx.session_id,
         "payload": ctx.payload,
         "messages_tail": _serialize_tail(ctx.messages, limit=tail_limit),
     }

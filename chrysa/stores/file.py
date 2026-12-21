@@ -27,17 +27,17 @@ from chrysa.stores.codec import PayloadCodec
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message
 
-_SAFE_THREAD_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _B64_PREFIX = "b64:"
 
 P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def _validate_thread_id(thread_id: str) -> str:
-    if thread_id in (".", "..") or not _SAFE_THREAD_RE.match(thread_id):
-        raise ValueError(f"Invalid thread_id for file store: {thread_id!r}")
-    return thread_id
+def _validate_session_id(session_id: str) -> str:
+    if session_id in (".", "..") or not _SAFE_SESSION_RE.match(session_id):
+        raise ValueError(f"Invalid session_id for file store: {session_id!r}")
+    return session_id
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -97,9 +97,9 @@ def _unpack_blob(text: str) -> bytes:
 
 
 class FileSessionStore(BaseSessionStore):
-    """Zero-dependency local filesystem store (one directory per thread, JSONL logs).
+    """Zero-dependency local filesystem store (one directory per session, JSONL logs).
 
-    Layout per thread: ``meta.json``, ``messages.jsonl``, ``compactions.jsonl``,
+    Layout per session: ``meta.json``, ``messages.jsonl``, ``compactions.jsonl``,
     ``pending.json``. Payloads go through the codec; envelopes stay readable.
     """
 
@@ -115,17 +115,17 @@ class FileSessionStore(BaseSessionStore):
 
     async def _locked(
         self,
-        thread_id: str,
+        session_id: str,
         fn: Callable[Concatenate[str, P], R],
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> R:
-        lock = self._locks.setdefault(thread_id, asyncio.Lock())
+        lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            return await asyncio.to_thread(fn, thread_id, *args, **kwargs)
+            return await asyncio.to_thread(fn, session_id, *args, **kwargs)
 
-    def _path(self, thread_id: str, name: str) -> Path:
-        return self.root_dir / _validate_thread_id(thread_id) / name
+    def _path(self, session_id: str, name: str) -> Path:
+        return self.root_dir / _validate_session_id(session_id) / name
 
     def _pack(self, value: Any) -> str:
         return _pack_blob(encode_record(self.codec, value))
@@ -135,13 +135,13 @@ class FileSessionStore(BaseSessionStore):
 
     # ── Sync helpers executed off the event loop ──
 
-    def _read_session(self, thread_id: str) -> SessionRecord | None:
-        path = self._path(thread_id, "meta.json")
+    def _read_session(self, session_id: str) -> SessionRecord | None:
+        path = self._path(session_id, "meta.json")
         if not path.exists():
             return None
         outer = _read_json(path)
         return SessionRecord(
-            thread_id=outer["thread_id"],
+            session_id=outer["session_id"],
             workspace=outer["workspace"],
             created_at=outer["created_at"],
             updated_at=outer["updated_at"],
@@ -149,11 +149,11 @@ class FileSessionStore(BaseSessionStore):
             meta=self.codec.decode(_unpack_blob(outer["meta"])),
         )
 
-    def _write_session(self, thread_id: str, record: SessionRecord) -> None:
+    def _write_session(self, session_id: str, record: SessionRecord) -> None:
         _write_json(
-            self._path(thread_id, "meta.json"),
+            self._path(session_id, "meta.json"),
             {
-                "thread_id": record.thread_id,
+                "session_id": record.session_id,
                 "workspace": record.workspace,
                 "created_at": record.created_at,
                 "updated_at": record.updated_at,
@@ -171,21 +171,21 @@ class FileSessionStore(BaseSessionStore):
             if entry.is_dir() and (rec := self._read_session(entry.name)) is not None
         ]
 
-    def _delete_session(self, thread_id: str) -> bool:
-        tdir = self._path(thread_id, "")
-        if not tdir.exists():
+    def _delete_session(self, session_id: str) -> bool:
+        session_dir = self._path(session_id, "")
+        if not session_dir.exists():
             return False
-        shutil.rmtree(tdir)
+        shutil.rmtree(session_dir)
         return True
 
     def _append_messages(
-        self, thread_id: str, messages: Sequence[Message], workspace: str | None
+        self, session_id: str, messages: Sequence[Message], workspace: str | None
     ) -> list[StoredMessage]:
         now = time.time()
-        session = self._read_session(thread_id) or SessionRecord(
-            thread_id=thread_id, created_at=now
+        session = self._read_session(session_id) or SessionRecord(
+            session_id=session_id, created_at=now
         )
-        path = self._path(thread_id, "messages.jsonl")
+        path = self._path(session_id, "messages.jsonl")
         rows = _read_jsonl(path)
         next_seq = rows[-1]["seq"] + 1 if rows else 1
         appended = [
@@ -203,7 +203,7 @@ class FileSessionStore(BaseSessionStore):
             f.flush()
             os.fsync(f.fileno())
         self._write_session(
-            thread_id,
+            session_id,
             replace(
                 session,
                 workspace=session.workspace if workspace is None else workspace,
@@ -215,7 +215,7 @@ class FileSessionStore(BaseSessionStore):
 
     def _get_messages(
         self,
-        thread_id: str,
+        session_id: str,
         after_seq: int,
         before_seq: int | None,
         limit: int | None,
@@ -223,7 +223,7 @@ class FileSessionStore(BaseSessionStore):
     ) -> list[StoredMessage]:
         rows = [
             row
-            for row in _read_jsonl(self._path(thread_id, "messages.jsonl"))
+            for row in _read_jsonl(self._path(session_id, "messages.jsonl"))
             if row["seq"] > after_seq
             and (before_seq is None or row["seq"] < before_seq)
         ]
@@ -238,24 +238,24 @@ class FileSessionStore(BaseSessionStore):
             for row in rows[:limit]
         ]
 
-    def _delete_messages_after(self, thread_id: str, seq: int) -> int:
-        path = self._path(thread_id, "messages.jsonl")
+    def _delete_messages_after(self, session_id: str, seq: int) -> int:
+        path = self._path(session_id, "messages.jsonl")
         rows = _read_jsonl(path)
         kept = [row for row in rows if row["seq"] <= seq]
         deleted = len(rows) - len(kept)
         if deleted == 0:
             return 0
         _write_jsonl(path, kept)
-        session = self._read_session(thread_id)
+        session = self._read_session(session_id)
         if session is not None:
             self._write_session(
-                thread_id,
+                session_id,
                 replace(session, updated_at=time.time(), message_count=len(kept)),
             )
         return deleted
 
-    def _save_compaction(self, thread_id: str, compaction: CompactionRecord) -> None:
-        path = self._path(thread_id, "compactions.jsonl")
+    def _save_compaction(self, session_id: str, compaction: CompactionRecord) -> None:
+        path = self._path(session_id, "compactions.jsonl")
         rows = [
             row
             for row in _read_jsonl(path)
@@ -272,65 +272,65 @@ class FileSessionStore(BaseSessionStore):
         rows.sort(key=lambda r: r["up_to_seq"])
         _write_jsonl(path, rows)
 
-    def _list_compactions(self, thread_id: str) -> list[CompactionRecord]:
+    def _list_compactions(self, session_id: str) -> list[CompactionRecord]:
         return [
             self._unpack(CompactionRecord, row["payload"])
-            for row in _read_jsonl(self._path(thread_id, "compactions.jsonl"))
+            for row in _read_jsonl(self._path(session_id, "compactions.jsonl"))
         ]
 
-    def _delete_compactions_after(self, thread_id: str, seq: int) -> int:
-        path = self._path(thread_id, "compactions.jsonl")
+    def _delete_compactions_after(self, session_id: str, seq: int) -> int:
+        path = self._path(session_id, "compactions.jsonl")
         rows = _read_jsonl(path)
         kept = [row for row in rows if row["up_to_seq"] <= seq]
         if len(kept) != len(rows):
             _write_jsonl(path, kept)
         return len(rows) - len(kept)
 
-    def _read_pending(self, thread_id: str) -> dict[str, str]:
-        path = self._path(thread_id, "pending.json")
+    def _read_pending(self, session_id: str) -> dict[str, str]:
+        path = self._path(session_id, "pending.json")
         return _read_json(path) if path.exists() else {}
 
-    def _write_pending(self, thread_id: str, items: dict[str, str]) -> None:
-        path = self._path(thread_id, "pending.json")
+    def _write_pending(self, session_id: str, items: dict[str, str]) -> None:
+        path = self._path(session_id, "pending.json")
         if items:
             _write_json(path, items)
         else:
             path.unlink(missing_ok=True)
 
-    def _save_pending(self, thread_id: str, pending: PendingInteraction) -> None:
-        items = self._read_pending(thread_id)
+    def _save_pending(self, session_id: str, pending: PendingInteraction) -> None:
+        items = self._read_pending(session_id)
         items[pending.interaction_id] = self._pack(pending)
-        self._write_pending(thread_id, items)
+        self._write_pending(session_id, items)
 
     def _get_pending(
-        self, thread_id: str, interaction_id: str
+        self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None:
-        packed = self._read_pending(thread_id).get(interaction_id)
+        packed = self._read_pending(session_id).get(interaction_id)
         return self._unpack(PendingInteraction, packed) if packed else None
 
-    def _list_pending(self, thread_id: str) -> list[PendingInteraction]:
+    def _list_pending(self, session_id: str) -> list[PendingInteraction]:
         return [
             self._unpack(PendingInteraction, v)
-            for v in self._read_pending(thread_id).values()
+            for v in self._read_pending(session_id).values()
         ]
 
-    def _clear_pending(self, thread_id: str, interaction_id: str | None) -> bool:
-        items = self._read_pending(thread_id)
+    def _clear_pending(self, session_id: str, interaction_id: str | None) -> bool:
+        items = self._read_pending(session_id)
         if interaction_id is None:
-            self._write_pending(thread_id, {})
+            self._write_pending(session_id, {})
             return bool(items)
         if items.pop(interaction_id, None) is None:
             return False
-        self._write_pending(thread_id, items)
+        self._write_pending(session_id, items)
         return True
 
     # ── Async API ──
 
-    async def get_session(self, thread_id: str) -> SessionRecord | None:
-        return await self._locked(thread_id, self._read_session)
+    async def get_session(self, session_id: str) -> SessionRecord | None:
+        return await self._locked(session_id, self._read_session)
 
     async def upsert_session(self, record: SessionRecord) -> None:
-        await self._locked(record.thread_id, self._write_session, record)
+        await self._locked(record.session_id, self._write_session, record)
 
     async def list_sessions(
         self,
@@ -344,26 +344,26 @@ class FileSessionStore(BaseSessionStore):
             for s in await asyncio.to_thread(self._list_sessions)
             if workspace is None or s.workspace == workspace
         ]
-        sessions.sort(key=lambda s: (s.updated_at, s.thread_id), reverse=True)
+        sessions.sort(key=lambda s: (s.updated_at, s.session_id), reverse=True)
         return sessions[offset : offset + limit]
 
-    async def delete_session(self, thread_id: str) -> bool:
-        return await self._locked(thread_id, self._delete_session)
+    async def delete_session(self, session_id: str) -> bool:
+        return await self._locked(session_id, self._delete_session)
 
     async def append_messages(
         self,
-        thread_id: str,
+        session_id: str,
         messages: Sequence[Message],
         *,
         workspace: str | None = None,
     ) -> list[StoredMessage]:
         return await self._locked(
-            thread_id, self._append_messages, list(messages), workspace
+            session_id, self._append_messages, list(messages), workspace
         )
 
     async def get_messages(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         after_seq: int = 0,
         before_seq: int | None = None,
@@ -371,42 +371,42 @@ class FileSessionStore(BaseSessionStore):
         reverse: bool = False,
     ) -> list[StoredMessage]:
         return await self._locked(
-            thread_id, self._get_messages, after_seq, before_seq, limit, reverse
+            session_id, self._get_messages, after_seq, before_seq, limit, reverse
         )
 
-    async def delete_messages_after(self, thread_id: str, seq: int) -> int:
-        return await self._locked(thread_id, self._delete_messages_after, seq)
+    async def delete_messages_after(self, session_id: str, seq: int) -> int:
+        return await self._locked(session_id, self._delete_messages_after, seq)
 
     async def save_compaction(
-        self, thread_id: str, compaction: CompactionRecord
+        self, session_id: str, compaction: CompactionRecord
     ) -> None:
-        await self._locked(thread_id, self._save_compaction, compaction)
+        await self._locked(session_id, self._save_compaction, compaction)
 
-    async def get_latest_compaction(self, thread_id: str) -> CompactionRecord | None:
-        items = await self.list_compactions(thread_id)
+    async def get_latest_compaction(self, session_id: str) -> CompactionRecord | None:
+        items = await self.list_compactions(session_id)
         return items[-1] if items else None
 
-    async def list_compactions(self, thread_id: str) -> list[CompactionRecord]:
-        return await self._locked(thread_id, self._list_compactions)
+    async def list_compactions(self, session_id: str) -> list[CompactionRecord]:
+        return await self._locked(session_id, self._list_compactions)
 
-    async def delete_compactions_after(self, thread_id: str, seq: int) -> int:
-        return await self._locked(thread_id, self._delete_compactions_after, seq)
+    async def delete_compactions_after(self, session_id: str, seq: int) -> int:
+        return await self._locked(session_id, self._delete_compactions_after, seq)
 
-    async def save_pending(self, thread_id: str, pending: PendingInteraction) -> None:
-        await self._locked(thread_id, self._save_pending, pending)
+    async def save_pending(self, session_id: str, pending: PendingInteraction) -> None:
+        await self._locked(session_id, self._save_pending, pending)
 
     async def get_pending(
-        self, thread_id: str, interaction_id: str
+        self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None:
-        return await self._locked(thread_id, self._get_pending, interaction_id)
+        return await self._locked(session_id, self._get_pending, interaction_id)
 
-    async def list_pending(self, thread_id: str) -> list[PendingInteraction]:
-        return await self._locked(thread_id, self._list_pending)
+    async def list_pending(self, session_id: str) -> list[PendingInteraction]:
+        return await self._locked(session_id, self._list_pending)
 
     async def clear_pending(
-        self, thread_id: str, interaction_id: str | None = None
+        self, session_id: str, interaction_id: str | None = None
     ) -> bool:
-        return await self._locked(thread_id, self._clear_pending, interaction_id)
+        return await self._locked(session_id, self._clear_pending, interaction_id)
 
 
 def _hash_name(value: str, length: int = 64) -> str:

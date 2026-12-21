@@ -36,28 +36,28 @@ def session_schemas(*, real: str, blob: str) -> tuple[TableSchema, ...]:
             "chrysa_sessions",
             (
                 "CREATE TABLE IF NOT EXISTS chrysa_sessions ("
-                "thread_id TEXT PRIMARY KEY, "
+                "session_id TEXT PRIMARY KEY, "
                 "workspace TEXT NOT NULL DEFAULT '', "
                 f"created_at {real} NOT NULL, "
                 f"updated_at {real} NOT NULL, "
                 "message_count INTEGER NOT NULL DEFAULT 0, "
                 f"meta {blob} NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS idx_chrysa_sessions_workspace_updated "
-                "ON chrysa_sessions (workspace, updated_at DESC, thread_id DESC)",
+                "ON chrysa_sessions (workspace, updated_at DESC, session_id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_chrysa_sessions_updated "
-                "ON chrysa_sessions (updated_at DESC, thread_id DESC)",
+                "ON chrysa_sessions (updated_at DESC, session_id DESC)",
             ),
         ),
         TableSchema(
             "chrysa_messages",
             (
                 "CREATE TABLE IF NOT EXISTS chrysa_messages ("
-                "thread_id TEXT NOT NULL "
-                "REFERENCES chrysa_sessions(thread_id) ON DELETE CASCADE, "
+                "session_id TEXT NOT NULL "
+                "REFERENCES chrysa_sessions(session_id) ON DELETE CASCADE, "
                 "seq INTEGER NOT NULL, "
                 f"created_at {real} NOT NULL, "
                 f"payload {blob} NOT NULL, "
-                "PRIMARY KEY (thread_id, seq))",
+                "PRIMARY KEY (session_id, seq))",
             ),
         ),
         TableSchema(
@@ -65,25 +65,25 @@ def session_schemas(*, real: str, blob: str) -> tuple[TableSchema, ...]:
             (
                 "CREATE TABLE IF NOT EXISTS chrysa_compactions ("
                 "id TEXT PRIMARY KEY, "
-                "thread_id TEXT NOT NULL "
-                "REFERENCES chrysa_sessions(thread_id) ON DELETE CASCADE, "
+                "session_id TEXT NOT NULL "
+                "REFERENCES chrysa_sessions(session_id) ON DELETE CASCADE, "
                 "up_to_seq INTEGER NOT NULL, "
                 f"created_at {real} NOT NULL, "
                 f"payload {blob} NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS idx_chrysa_compactions_thread_seq "
-                "ON chrysa_compactions (thread_id, up_to_seq)",
+                "CREATE INDEX IF NOT EXISTS idx_chrysa_compactions_session_seq "
+                "ON chrysa_compactions (session_id, up_to_seq)",
             ),
         ),
         TableSchema(
             "chrysa_pending_interactions",
             (
                 "CREATE TABLE IF NOT EXISTS chrysa_pending_interactions ("
-                "thread_id TEXT NOT NULL "
-                "REFERENCES chrysa_sessions(thread_id) ON DELETE CASCADE, "
+                "session_id TEXT NOT NULL "
+                "REFERENCES chrysa_sessions(session_id) ON DELETE CASCADE, "
                 "interaction_id TEXT NOT NULL, "
                 f"created_at {real} NOT NULL, "
                 f"payload {blob} NOT NULL, "
-                "PRIMARY KEY (thread_id, interaction_id))",
+                "PRIMARY KEY (session_id, interaction_id))",
             ),
         ),
     )
@@ -136,7 +136,7 @@ class SqlBackend(ABC):
     def transaction(self) -> AbstractAsyncContextManager[SqlConnection]: ...
 
 
-_SESSION_COLUMNS = "thread_id, workspace, created_at, updated_at, message_count, meta"
+_SESSION_COLUMNS = "session_id, workspace, created_at, updated_at, message_count, meta"
 _PENDING_ORDER = "ORDER BY created_at ASC, interaction_id ASC"
 
 
@@ -159,9 +159,9 @@ class SqlSessionStore(BaseSessionStore):
         await self._db.close()
 
     def _session(self, row: Row) -> SessionRecord:
-        thread_id, workspace, created_at, updated_at, message_count, meta = row
+        session_id, workspace, created_at, updated_at, message_count, meta = row
         return SessionRecord(
-            thread_id=thread_id,
+            session_id=session_id,
             workspace=workspace,
             created_at=created_at,
             updated_at=updated_at,
@@ -183,11 +183,11 @@ class SqlSessionStore(BaseSessionStore):
     def _pending(self, row: Row) -> PendingInteraction:
         return decode_record(self.codec, PendingInteraction, bytes(row[0]))
 
-    async def get_session(self, thread_id: str) -> SessionRecord | None:
+    async def get_session(self, session_id: str) -> SessionRecord | None:
         async with self._db.connection() as conn:
             row = await conn.fetchone(
-                f"SELECT {_SESSION_COLUMNS} FROM chrysa_sessions WHERE thread_id = ?",
-                (thread_id,),
+                f"SELECT {_SESSION_COLUMNS} FROM chrysa_sessions WHERE session_id = ?",
+                (session_id,),
             )
         return self._session(row) if row is not None else None
 
@@ -197,13 +197,13 @@ class SqlSessionStore(BaseSessionStore):
             await conn.execute(
                 f"INSERT INTO chrysa_sessions ({_SESSION_COLUMNS}) "
                 "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (thread_id) DO UPDATE SET "
+                "ON CONFLICT (session_id) DO UPDATE SET "
                 "workspace = excluded.workspace, "
                 "updated_at = excluded.updated_at, "
                 "message_count = excluded.message_count, "
                 "meta = excluded.meta",
                 (
-                    record.thread_id,
+                    record.session_id,
                     record.workspace,
                     record.created_at,
                     record.updated_at,
@@ -225,21 +225,21 @@ class SqlSessionStore(BaseSessionStore):
         async with self._db.connection() as conn:
             rows = await conn.fetchall(
                 f"SELECT {_SESSION_COLUMNS} FROM chrysa_sessions {where}"
-                "ORDER BY updated_at DESC, thread_id DESC LIMIT ? OFFSET ?",
+                "ORDER BY updated_at DESC, session_id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
         return [self._session(row) for row in rows]
 
-    async def delete_session(self, thread_id: str) -> bool:
+    async def delete_session(self, session_id: str) -> bool:
         async with self._db.connection() as conn:
             deleted = await conn.execute(
-                "DELETE FROM chrysa_sessions WHERE thread_id = ?", (thread_id,)
+                "DELETE FROM chrysa_sessions WHERE session_id = ?", (session_id,)
             )
         return deleted > 0
 
     async def append_messages(
         self,
-        thread_id: str,
+        session_id: str,
         messages: Sequence[Message],
         *,
         workspace: str | None = None,
@@ -250,23 +250,23 @@ class SqlSessionStore(BaseSessionStore):
         async with self._db.transaction() as conn:
             await conn.execute(
                 f"INSERT INTO chrysa_sessions ({_SESSION_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT (thread_id) DO UPDATE SET "
+                "VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT (session_id) DO UPDATE SET "
                 "workspace = COALESCE(?, chrysa_sessions.workspace)",
-                (thread_id, workspace or "", now, now, empty_meta, workspace),
+                (session_id, workspace or "", now, now, empty_meta, workspace),
             )
             row = await conn.fetchone(
-                "SELECT COALESCE(MAX(seq), 0) FROM chrysa_messages WHERE thread_id = ?",
-                (thread_id,),
+                "SELECT COALESCE(MAX(seq), 0) FROM chrysa_messages WHERE session_id = ?",
+                (session_id,),
             )
             assert row is not None
             first_seq = row[0] + 1
             for offset, payload in enumerate(payloads):
                 await conn.execute(
-                    "INSERT INTO chrysa_messages (thread_id, seq, created_at, payload) "
+                    "INSERT INTO chrysa_messages (session_id, seq, created_at, payload) "
                     "VALUES (?, ?, ?, ?)",
-                    (thread_id, first_seq + offset, now, payload),
+                    (session_id, first_seq + offset, now, payload),
                 )
-            await _refresh_message_count(conn, thread_id, now)
+            await _refresh_message_count(conn, session_id, now)
         return [
             StoredMessage(seq=first_seq + offset, message=message, created_at=now)
             for offset, message in enumerate(messages)
@@ -274,15 +274,15 @@ class SqlSessionStore(BaseSessionStore):
 
     async def get_messages(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         after_seq: int = 0,
         before_seq: int | None = None,
         limit: int | None = None,
         reverse: bool = False,
     ) -> list[StoredMessage]:
-        sql = "SELECT seq, created_at, payload FROM chrysa_messages WHERE thread_id = ? AND seq > ?"
-        params: list[Any] = [thread_id, after_seq]
+        sql = "SELECT seq, created_at, payload FROM chrysa_messages WHERE session_id = ? AND seq > ?"
+        params: list[Any] = [session_id, after_seq]
         if before_seq is not None:
             sql += " AND seq < ?"
             params.append(before_seq)
@@ -294,114 +294,114 @@ class SqlSessionStore(BaseSessionStore):
             rows = await conn.fetchall(sql, params)
         return [self._stored_message(row) for row in rows]
 
-    async def delete_messages_after(self, thread_id: str, seq: int) -> int:
+    async def delete_messages_after(self, session_id: str, seq: int) -> int:
         async with self._db.transaction() as conn:
             deleted = await conn.execute(
-                "DELETE FROM chrysa_messages WHERE thread_id = ? AND seq > ?",
-                (thread_id, seq),
+                "DELETE FROM chrysa_messages WHERE session_id = ? AND seq > ?",
+                (session_id, seq),
             )
             if deleted:
-                await _refresh_message_count(conn, thread_id, time.time())
+                await _refresh_message_count(conn, session_id, time.time())
         return deleted
 
     async def save_compaction(
-        self, thread_id: str, compaction: CompactionRecord
+        self, session_id: str, compaction: CompactionRecord
     ) -> None:
         payload = encode_record(self.codec, compaction)
         async with self._db.connection() as conn:
             await conn.execute(
                 "INSERT INTO chrysa_compactions "
-                "(id, thread_id, up_to_seq, created_at, payload) "
+                "(id, session_id, up_to_seq, created_at, payload) "
                 "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT (id) DO UPDATE SET "
                 "up_to_seq = excluded.up_to_seq, payload = excluded.payload",
                 (
                     compaction.id,
-                    thread_id,
+                    session_id,
                     compaction.up_to_seq,
                     compaction.created_at,
                     payload,
                 ),
             )
 
-    async def get_latest_compaction(self, thread_id: str) -> CompactionRecord | None:
+    async def get_latest_compaction(self, session_id: str) -> CompactionRecord | None:
         async with self._db.connection() as conn:
             row = await conn.fetchone(
-                "SELECT payload FROM chrysa_compactions WHERE thread_id = ? "
+                "SELECT payload FROM chrysa_compactions WHERE session_id = ? "
                 "ORDER BY up_to_seq DESC, created_at DESC LIMIT 1",
-                (thread_id,),
+                (session_id,),
             )
         return self._compaction(row) if row is not None else None
 
-    async def list_compactions(self, thread_id: str) -> list[CompactionRecord]:
+    async def list_compactions(self, session_id: str) -> list[CompactionRecord]:
         async with self._db.connection() as conn:
             rows = await conn.fetchall(
-                "SELECT payload FROM chrysa_compactions WHERE thread_id = ? "
+                "SELECT payload FROM chrysa_compactions WHERE session_id = ? "
                 "ORDER BY up_to_seq ASC, created_at ASC",
-                (thread_id,),
+                (session_id,),
             )
         return [self._compaction(row) for row in rows]
 
-    async def delete_compactions_after(self, thread_id: str, seq: int) -> int:
+    async def delete_compactions_after(self, session_id: str, seq: int) -> int:
         async with self._db.connection() as conn:
             return await conn.execute(
-                "DELETE FROM chrysa_compactions WHERE thread_id = ? AND up_to_seq > ?",
-                (thread_id, seq),
+                "DELETE FROM chrysa_compactions WHERE session_id = ? AND up_to_seq > ?",
+                (session_id, seq),
             )
 
-    async def save_pending(self, thread_id: str, pending: PendingInteraction) -> None:
+    async def save_pending(self, session_id: str, pending: PendingInteraction) -> None:
         payload = encode_record(self.codec, pending)
         async with self._db.connection() as conn:
             await conn.execute(
                 "INSERT INTO chrysa_pending_interactions "
-                "(thread_id, interaction_id, created_at, payload) "
+                "(session_id, interaction_id, created_at, payload) "
                 "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT (thread_id, interaction_id) DO UPDATE SET "
+                "ON CONFLICT (session_id, interaction_id) DO UPDATE SET "
                 "created_at = excluded.created_at, payload = excluded.payload",
-                (thread_id, pending.interaction_id, pending.created_at, payload),
+                (session_id, pending.interaction_id, pending.created_at, payload),
             )
 
     async def get_pending(
-        self, thread_id: str, interaction_id: str
+        self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None:
         async with self._db.connection() as conn:
             row = await conn.fetchone(
                 "SELECT payload FROM chrysa_pending_interactions "
-                "WHERE thread_id = ? AND interaction_id = ?",
-                (thread_id, interaction_id),
+                "WHERE session_id = ? AND interaction_id = ?",
+                (session_id, interaction_id),
             )
         return self._pending(row) if row is not None else None
 
-    async def list_pending(self, thread_id: str) -> list[PendingInteraction]:
+    async def list_pending(self, session_id: str) -> list[PendingInteraction]:
         async with self._db.connection() as conn:
             rows = await conn.fetchall(
                 "SELECT payload FROM chrysa_pending_interactions "
-                f"WHERE thread_id = ? {_PENDING_ORDER}",
-                (thread_id,),
+                f"WHERE session_id = ? {_PENDING_ORDER}",
+                (session_id,),
             )
         return [self._pending(row) for row in rows]
 
     async def clear_pending(
-        self, thread_id: str, interaction_id: str | None = None
+        self, session_id: str, interaction_id: str | None = None
     ) -> bool:
-        sql = "DELETE FROM chrysa_pending_interactions WHERE thread_id = ?"
-        params: tuple[str, ...] = (thread_id,)
+        sql = "DELETE FROM chrysa_pending_interactions WHERE session_id = ?"
+        params: tuple[str, ...] = (session_id,)
         if interaction_id is not None:
             sql += " AND interaction_id = ?"
-            params = (thread_id, interaction_id)
+            params = (session_id, interaction_id)
         async with self._db.connection() as conn:
             deleted = await conn.execute(sql, params)
         return deleted > 0
 
 
 async def _refresh_message_count(
-    conn: SqlConnection, thread_id: str, updated_at: float
+    conn: SqlConnection, session_id: str, updated_at: float
 ) -> None:
     await conn.execute(
         "UPDATE chrysa_sessions SET updated_at = ?, message_count = "
-        "(SELECT COUNT(*) FROM chrysa_messages WHERE thread_id = ?) "
-        "WHERE thread_id = ?",
-        (updated_at, thread_id, thread_id),
+        "(SELECT COUNT(*) FROM chrysa_messages WHERE session_id = ?) "
+        "WHERE session_id = ?",
+        (updated_at, session_id, session_id),
     )
 
 

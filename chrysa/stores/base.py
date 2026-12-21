@@ -21,7 +21,7 @@ def new_compaction_id() -> str:
 
 @dataclass(frozen=True)
 class SessionRecord:
-    thread_id: str
+    session_id: str
     workspace: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -93,7 +93,7 @@ class BaseSessionStore(ABC):
     # ── Session metadata primitives ──
 
     @abstractmethod
-    async def get_session(self, thread_id: str) -> SessionRecord | None: ...
+    async def get_session(self, session_id: str) -> SessionRecord | None: ...
 
     @abstractmethod
     async def upsert_session(self, record: SessionRecord) -> None: ...
@@ -108,14 +108,14 @@ class BaseSessionStore(ABC):
     ) -> list[SessionRecord]: ...
 
     @abstractmethod
-    async def delete_session(self, thread_id: str) -> bool: ...
+    async def delete_session(self, session_id: str) -> bool: ...
 
-    # ── Message log primitives (1-based monotonic seq per thread) ──
+    # ── Message log primitives (1-based monotonic seq per session) ──
 
     @abstractmethod
     async def append_messages(
         self,
-        thread_id: str,
+        session_id: str,
         messages: Sequence[Message],
         *,
         workspace: str | None = None,
@@ -124,7 +124,7 @@ class BaseSessionStore(ABC):
     @abstractmethod
     async def get_messages(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         after_seq: int = 0,
         before_seq: int | None = None,
@@ -133,57 +133,57 @@ class BaseSessionStore(ABC):
     ) -> list[StoredMessage]: ...
 
     @abstractmethod
-    async def delete_messages_after(self, thread_id: str, seq: int) -> int: ...
+    async def delete_messages_after(self, session_id: str, seq: int) -> int: ...
 
     # ── Compaction boundary primitives ──
 
     @abstractmethod
     async def save_compaction(
-        self, thread_id: str, compaction: CompactionRecord
+        self, session_id: str, compaction: CompactionRecord
     ) -> None: ...
 
     @abstractmethod
     async def get_latest_compaction(
-        self, thread_id: str
+        self, session_id: str
     ) -> CompactionRecord | None: ...
 
     @abstractmethod
-    async def list_compactions(self, thread_id: str) -> list[CompactionRecord]: ...
+    async def list_compactions(self, session_id: str) -> list[CompactionRecord]: ...
 
     @abstractmethod
-    async def delete_compactions_after(self, thread_id: str, seq: int) -> int: ...
+    async def delete_compactions_after(self, session_id: str, seq: int) -> int: ...
 
     # ── Pending durable interaction primitives ──
 
     @abstractmethod
     async def save_pending(
-        self, thread_id: str, pending: PendingInteraction
+        self, session_id: str, pending: PendingInteraction
     ) -> None: ...
 
     @abstractmethod
     async def get_pending(
-        self, thread_id: str, interaction_id: str
+        self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None: ...
 
     @abstractmethod
-    async def list_pending(self, thread_id: str) -> list[PendingInteraction]: ...
+    async def list_pending(self, session_id: str) -> list[PendingInteraction]: ...
 
     @abstractmethod
     async def clear_pending(
-        self, thread_id: str, interaction_id: str | None = None
+        self, session_id: str, interaction_id: str | None = None
     ) -> bool: ...
 
     # ── High-level operations shared across all backends ──
 
-    async def load_active(self, thread_id: str) -> ActiveContext:
-        compaction = await self.get_latest_compaction(thread_id)
+    async def load_active(self, session_id: str) -> ActiveContext:
+        compaction = await self.get_latest_compaction(session_id)
         after_seq = compaction.up_to_seq if compaction is not None else 0
-        tail = await self.get_messages(thread_id, after_seq=after_seq)
+        tail = await self.get_messages(session_id, after_seq=after_seq)
         return ActiveContext(compaction=compaction, tail=tuple(tail))
 
     async def page_history(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         before_seq: int | None = None,
         limit: int = 50,
@@ -191,7 +191,7 @@ class BaseSessionStore(ABC):
         if not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         rows = await self.get_messages(
-            thread_id,
+            session_id,
             before_seq=before_seq,
             limit=limit + 1,
             reverse=True,
@@ -200,38 +200,38 @@ class BaseSessionStore(ABC):
         next_cursor = page_rows[0].seq if len(rows) > limit else None
         return HistoryPage(messages=tuple(page_rows), next_cursor=next_cursor)
 
-    async def rewind(self, thread_id: str, up_to_seq: int) -> int:
+    async def rewind(self, session_id: str, up_to_seq: int) -> int:
         if up_to_seq < 0:
             raise ValueError("up_to_seq must be >= 0")
-        deleted = await self.delete_messages_after(thread_id, up_to_seq)
-        await self.delete_compactions_after(thread_id, up_to_seq)
-        await self.clear_pending(thread_id)
+        deleted = await self.delete_messages_after(session_id, up_to_seq)
+        await self.delete_compactions_after(session_id, up_to_seq)
+        await self.clear_pending(session_id)
         return deleted
 
     async def fork(
         self,
-        source_thread_id: str,
-        target_thread_id: str,
+        source_session_id: str,
+        target_session_id: str,
         *,
         up_to_seq: int | None = None,
         workspace: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> SessionRecord:
-        if source_thread_id == target_thread_id:
-            raise ValueError("source_thread_id and target_thread_id must differ")
-        source = await self.get_session(source_thread_id)
+        if source_session_id == target_session_id:
+            raise ValueError("source_session_id and target_session_id must differ")
+        source = await self.get_session(source_session_id)
         if source is None:
-            raise KeyError(f"Source session not found: {source_thread_id!r}")
-        if await self.get_session(target_thread_id) is not None:
-            raise ValueError(f"Target session already exists: {target_thread_id!r}")
+            raise KeyError(f"Source session not found: {source_session_id!r}")
+        if await self.get_session(target_session_id) is not None:
+            raise ValueError(f"Target session already exists: {target_session_id!r}")
 
         before_seq = up_to_seq + 1 if up_to_seq is not None else None
-        copied_rows = await self.get_messages(source_thread_id, before_seq=before_seq)
+        copied_rows = await self.get_messages(source_session_id, before_seq=before_seq)
         target_workspace = source.workspace if workspace is None else workspace
         now = time.time()
         await self.upsert_session(
             SessionRecord(
-                thread_id=target_thread_id,
+                session_id=target_session_id,
                 workspace=target_workspace,
                 created_at=now,
                 updated_at=now,
@@ -241,19 +241,19 @@ class BaseSessionStore(ABC):
 
         if copied_rows:
             await self.append_messages(
-                target_thread_id,
+                target_session_id,
                 [row.message for row in copied_rows],
                 workspace=target_workspace,
             )
             max_seq = copied_rows[-1].seq
-            for compaction in await self.list_compactions(source_thread_id):
+            for compaction in await self.list_compactions(source_session_id):
                 if compaction.up_to_seq <= max_seq:
                     await self.save_compaction(
-                        target_thread_id,
+                        target_session_id,
                         replace(compaction, id=new_compaction_id()),
                     )
 
-        saved = await self.get_session(target_thread_id)
+        saved = await self.get_session(target_session_id)
         assert saved is not None
         return saved
 

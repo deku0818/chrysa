@@ -32,12 +32,12 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
     )
 
     hit = await reg.dispatch_first(
-        HookContext(event="PreToolUse", thread_id="t1", payload={"tool_name": "bash"})
+        HookContext(event="PreToolUse", session_id="t1", payload={"tool_name": "bash"})
     )
     assert hit == HookBlock(reason="blocked bash")
 
     miss = await reg.dispatch_first(
-        HookContext(event="PreToolUse", thread_id="t1", payload={"tool_name": "read"})
+        HookContext(event="PreToolUse", session_id="t1", payload={"tool_name": "read"})
     )
     assert miss is None
 
@@ -51,7 +51,7 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
             ),
         ]
     )
-    res = await shell.execute(HookContext(event="UserPromptSubmit", thread_id="t1"))
+    res = await shell.execute(HookContext(event="UserPromptSubmit", session_id="t1"))
     assert res == HookAdditionalContext(text="from-shell:UserPromptSubmit")
 
     assert parse_wire_output({"decision": "block", "stopReason": "nope"}) == HookBlock(
@@ -61,7 +61,7 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
     bad_json_shell = ShellHook([sys.executable, "-c", 'print("not valid json")'])
     assert (
         await bad_json_shell.execute(
-            HookContext(event="UserPromptSubmit", thread_id="t1")
+            HookContext(event="UserPromptSubmit", session_id="t1")
         )
         is None
     )
@@ -85,7 +85,7 @@ async def test_context_injector_xml_state_and_transient_none() -> None:
             return current["memory"]
 
     injector = ContextInjector([_EnvProvider(), _MemoryProvider()])
-    ctx = HookContext(event="UserPromptSubmit", thread_id="t1")
+    ctx = HookContext(event="UserPromptSubmit", session_id="t1")
 
     m1 = await injector.inject(UserMessage.from_content("first"), [], ctx)
     assert m1.content == (TextBlock("first"),)
@@ -130,8 +130,8 @@ async def test_context_injector_xml_state_and_transient_none() -> None:
 async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
     seen: list[str] = []
 
-    async def on_req(tid: str, pending: PendingInteraction) -> None:
-        seen.append(f"{tid}:{pending.interaction_id}")
+    async def on_req(session_id: str, pending: PendingInteraction) -> None:
+        seen.append(f"{session_id}:{pending.interaction_id}")
 
     inproc = InProcessInteractionChannel(on_request=on_req)
     req = PendingInteraction(
@@ -156,15 +156,15 @@ async def test_composite_observer_isolates_failures() -> None:
     recorded: list[str] = []
 
     class _Broken(NullObserver):
-        async def on_event(self, thread_id: str, event) -> None:
+        async def on_event(self, session_id: str, event) -> None:
             raise RuntimeError("boom")
 
     class _Good(NullObserver):
-        async def on_event(self, thread_id: str, event) -> None:
-            recorded.append(thread_id)
+        async def on_event(self, session_id: str, event) -> None:
+            recorded.append(session_id)
 
     comp = CompositeObserver([_Broken(), _Good()])
-    await comp.on_event("t1", TurnStartEvent(thread_id="t1", user_message_id="m1"))
+    await comp.on_event("t1", TurnStartEvent(session_id="t1", user_message_id="m1"))
     assert recorded == ["t1"]
 
 
@@ -179,7 +179,7 @@ async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
         lambda ctx: (seen.append("b"), HookAdditionalContext("late"))[1],
     )
     results = await registry.dispatch_collect(
-        HookContext(event="UserPromptSubmit", thread_id="t1")
+        HookContext(event="UserPromptSubmit", session_id="t1")
     )
     assert seen == ["a"]
     assert results == [HookBlock("nope")]
@@ -194,7 +194,7 @@ async def test_context_injector_preserves_existing_injected_blocks() -> None:
             return "workspace: /proj"
 
     injector = ContextInjector([_EnvProvider()])
-    ctx = HookContext(event="UserPromptSubmit", thread_id="t1")
+    ctx = HookContext(event="UserPromptSubmit", session_id="t1")
     base = UserMessage.from_content(
         "hi", injected="<attached-file>a.txt</attached-file>"
     )

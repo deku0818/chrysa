@@ -186,11 +186,11 @@ def _rejected(
     )
 
 
-def _drain_interjections(thread_id: str, ctx: RunContext) -> InterjectionEvent | None:
+def _drain_interjections(session_id: str, ctx: RunContext) -> InterjectionEvent | None:
     interjections = ctx.inbox.drain() if ctx.inbox is not None else []
     if not interjections:
         return None
-    return InterjectionEvent(thread_id=thread_id, messages=tuple(interjections))
+    return InterjectionEvent(session_id=session_id, messages=tuple(interjections))
 
 
 def _retry_delay(opts: RunOptions, attempt: int) -> float:
@@ -198,10 +198,10 @@ def _retry_delay(opts: RunOptions, attempt: int) -> float:
 
 
 def _turn_complete(
-    thread_id: str, message: AssistantMessage | None, usage: Usage | None = None
+    session_id: str, message: AssistantMessage | None, usage: Usage | None = None
 ) -> TurnEndEvent:
     return TurnEndEvent(
-        thread_id=thread_id,
+        session_id=session_id,
         assistant_message=message,
         usage=usage if usage is not None else message.usage if message else None,
     )
@@ -245,27 +245,27 @@ class AgentRunner:
 
     async def run(
         self,
-        thread_id: str,
+        session_id: str,
         user_input: str | UserMessage | Sequence[UserMessage] | None = None,
         *,
         options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         opts = options or self.default_options
-        ctx = context or RunContext(thread_id=thread_id)
+        ctx = context or RunContext(session_id=session_id)
 
-        if await self.store.get_session(thread_id) is None:
+        if await self.store.get_session(session_id) is None:
             await self.hooks.dispatch_collect(
-                self._hook_ctx("SessionStart", thread_id, (), ctx)
+                self._hook_ctx("SessionStart", session_id, (), ctx)
             )
         else:
-            await self._recover_stale_state(thread_id)
+            await self._recover_stale_state(session_id)
 
         if user_input is None:
             yield await self._emit(
-                thread_id, TurnStartEvent(thread_id=thread_id, user_message_id="")
+                session_id, TurnStartEvent(session_id=session_id, user_message_id="")
             )
-            async for ev in self._run_loop(thread_id, opts, ctx):
+            async for ev in self._run_loop(session_id, opts, ctx):
                 yield ev
             return
 
@@ -279,10 +279,10 @@ class AgentRunner:
                 raise ValueError("user_input sequence must not be empty")
         leading, user_msg = batch[:-1], batch[-1]
 
-        history = await self._active(thread_id)
+        history = await self._active(session_id)
         submit_ctx = self._hook_ctx(
             "UserPromptSubmit",
-            thread_id,
+            session_id,
             (*history, *leading, user_msg),
             ctx,
         )
@@ -290,12 +290,12 @@ class AgentRunner:
         block = next((r for r in results if isinstance(r, HookBlock)), None)
         if block is not None:
             yield await self._emit(
-                thread_id,
+                session_id,
                 ErrorEvent(
                     message=block.reason or "Blocked by hook", code="hook_blocked"
                 ),
             )
-            yield await self._emit(thread_id, _turn_complete(thread_id, None))
+            yield await self._emit(session_id, _turn_complete(session_id, None))
             return
 
         additions = [
@@ -320,24 +320,27 @@ class AgentRunner:
 
         compacted = False
         async for ev in self._compact(
-            thread_id, opts, ctx, force=False, pending=(*leading, injected_msg)
+            session_id, opts, ctx, force=False, pending=(*leading, injected_msg)
         ):
             compacted = compacted or isinstance(ev, CompactedEvent)
             yield ev
 
         final_msg = user_msg if compacted else injected_msg
         await self.store.append_messages(
-            thread_id, [*leading, final_msg], workspace=ctx.workspace or None
+            session_id, [*leading, final_msg], workspace=ctx.workspace or None
         )
         yield await self._emit(
-            thread_id, TurnStartEvent(thread_id=thread_id, user_message_id=final_msg.id)
+            session_id,
+            TurnStartEvent(session_id=session_id, user_message_id=final_msg.id),
         )
-        async for ev in self._run_loop(thread_id, opts, ctx, skip_initial_compact=True):
+        async for ev in self._run_loop(
+            session_id, opts, ctx, skip_initial_compact=True
+        ):
             yield ev
 
     async def resume(
         self,
-        thread_id: str,
+        session_id: str,
         interaction_id: str,
         response: InteractionResponse,
         *,
@@ -345,28 +348,28 @@ class AgentRunner:
         context: RunContext | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         opts = options or self.default_options
-        ctx = context or RunContext(thread_id=thread_id)
+        ctx = context or RunContext(session_id=session_id)
 
-        pending = await self.store.get_pending(thread_id, interaction_id)
+        pending = await self.store.get_pending(session_id, interaction_id)
         if pending is None:
             raise ValueError(
-                f"No pending interaction {interaction_id!r} for thread {thread_id!r}"
+                f"No pending interaction {interaction_id!r} for session {session_id!r}"
             )
-        await self.store.clear_pending(thread_id, interaction_id)
+        await self.store.clear_pending(session_id, interaction_id)
         yield await self._emit(
-            thread_id,
+            session_id,
             InteractionResolvedEvent(
                 interaction_id=interaction_id, decision=response.decision
             ),
         )
 
-        active = await self._active(thread_id)
+        active = await self._active(session_id)
         dangling = _dangling_tool_calls(active)
         call = next((tc for tc in dangling if tc.id == pending.tool_call_id), None)
         last_assistant = _last_assistant(active)
 
         if response.stop:
-            await self.store.clear_pending(thread_id)
+            await self.store.clear_pending(session_id)
             if dangling:
                 stopped_calls = [
                     (
@@ -378,17 +381,19 @@ class AgentRunner:
                     for tc in dangling
                 ]
                 async for ev in self._persist_tool_results(
-                    thread_id, stopped_calls, opts
+                    session_id, stopped_calls, opts
                 ):
                     yield ev
-            yield await self._emit(thread_id, _turn_complete(thread_id, last_assistant))
+            yield await self._emit(
+                session_id, _turn_complete(session_id, last_assistant)
+            )
             return
 
         if call is not None:
             if pending.stage == "authorize" and response.approved:
                 halted = False
                 async for ev in self._run_tools(
-                    thread_id,
+                    session_id,
                     [call],
                     opts,
                     ctx,
@@ -402,22 +407,23 @@ class AgentRunner:
             else:
                 raw_answer = _interaction_answer(pending, response)
                 async for ev in self._persist_tool_results(
-                    thread_id, [(call, raw_answer)], opts
+                    session_id, [(call, raw_answer)], opts
                 ):
                     yield ev
 
-        still_pending = await self.store.list_pending(thread_id)
+        still_pending = await self.store.list_pending(session_id)
         if still_pending:
             yield await self._emit(
-                thread_id, RunPausedEvent(thread_id=thread_id, pending=still_pending[0])
+                session_id,
+                RunPausedEvent(session_id=session_id, pending=still_pending[0]),
             )
             return
 
-        remaining = _dangling_tool_calls(await self._active(thread_id))
+        remaining = _dangling_tool_calls(await self._active(session_id))
         if remaining:
             halted = False
             async for ev in self._run_tools(
-                thread_id, remaining, opts, ctx, assistant_message=last_assistant
+                session_id, remaining, opts, ctx, assistant_message=last_assistant
             ):
                 halted = halted or isinstance(ev, _HALTING)
                 yield ev
@@ -430,15 +436,17 @@ class AgentRunner:
             and last_assistant is not None
             and len(last_assistant.tool_calls) == 1
         ):
-            yield await self._emit(thread_id, _turn_complete(thread_id, last_assistant))
+            yield await self._emit(
+                session_id, _turn_complete(session_id, last_assistant)
+            )
             return
 
-        async for ev in self._run_loop(thread_id, opts, ctx):
+        async for ev in self._run_loop(session_id, opts, ctx):
             yield ev
 
     async def _collect_result(
         self,
-        thread_id: str,
+        session_id: str,
         stream: AsyncIterator[RuntimeEvent],
         ctx: RunContext,
     ) -> RunResult:
@@ -452,7 +460,7 @@ class AgentRunner:
             elif isinstance(ev, RunPausedEvent):
                 paused = ev.pending
         return RunResult(
-            thread_id=thread_id,
+            session_id=session_id,
             assistant_message=ended.assistant_message if ended else None,
             paused=paused,
             drained=ctx.drain_token is not None and ctx.drain_token.is_draining,
@@ -462,56 +470,56 @@ class AgentRunner:
 
     async def run_to_completion(
         self,
-        thread_id: str,
+        session_id: str,
         user_input: str | UserMessage,
         *,
         options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> RunResult:
-        ctx = context or RunContext(thread_id=thread_id)
+        ctx = context or RunContext(session_id=session_id)
         return await self._collect_result(
-            thread_id,
-            self.run(thread_id, user_input, options=options, context=ctx),
+            session_id,
+            self.run(session_id, user_input, options=options, context=ctx),
             ctx,
         )
 
     async def resume_to_completion(
         self,
-        thread_id: str,
+        session_id: str,
         interaction_id: str,
         response: InteractionResponse,
         *,
         options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> RunResult:
-        ctx = context or RunContext(thread_id=thread_id)
+        ctx = context or RunContext(session_id=session_id)
         return await self._collect_result(
-            thread_id,
+            session_id,
             self.resume(
-                thread_id, interaction_id, response, options=options, context=ctx
+                session_id, interaction_id, response, options=options, context=ctx
             ),
             ctx,
         )
 
     async def compact(
         self,
-        thread_id: str,
+        session_id: str,
         *,
         options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> CompactedEvent | None:
         """Offline manual compaction entry point (bypasses token threshold)."""
         if context is None:
-            session = await self.store.get_session(thread_id)
+            session = await self.store.get_session(session_id)
             ctx = RunContext(
-                thread_id=thread_id,
+                session_id=session_id,
                 workspace=session.workspace if session is not None else "",
             )
         else:
             ctx = context
         compacted: CompactedEvent | None = None
         async for ev in self._compact(
-            thread_id, options or self.default_options, ctx, force=True
+            session_id, options or self.default_options, ctx, force=True
         ):
             if isinstance(ev, CompactedEvent):
                 compacted = ev
@@ -519,8 +527,8 @@ class AgentRunner:
 
     # ── Shared helpers ──
 
-    async def _emit(self, thread_id: str, event: RuntimeEvent) -> RuntimeEvent:
-        await self.observer.on_event(thread_id, event)
+    async def _emit(self, session_id: str, event: RuntimeEvent) -> RuntimeEvent:
+        await self.observer.on_event(session_id, event)
         return event
 
     async def _tools(self, opts: RunOptions) -> list[Tool]:
@@ -528,20 +536,20 @@ class AgentRunner:
             enabled=opts.enabled_tools, disabled=opts.disabled_tools
         )
 
-    async def _active(self, thread_id: str) -> list[Message]:
-        return active_messages(await self.store.load_active(thread_id))
+    async def _active(self, session_id: str) -> list[Message]:
+        return active_messages(await self.store.load_active(session_id))
 
     def _hook_ctx(
         self,
         event: HookEvent,
-        thread_id: str,
+        session_id: str,
         messages: Sequence[Message],
         ctx: RunContext,
         payload: dict[str, Any] | None = None,
     ) -> HookContext:
         return HookContext(
             event=event,
-            thread_id=thread_id,
+            session_id=session_id,
             messages=tuple(messages),
             payload={"workspace": ctx.workspace, **(payload or {})},
             state=ctx.state,
@@ -564,13 +572,13 @@ class AgentRunner:
             provider_options=opts.provider_options,
         )
 
-    async def _recover_stale_state(self, thread_id: str) -> None:
-        dangling = _dangling_tool_calls(await self._active(thread_id))
+    async def _recover_stale_state(self, session_id: str) -> None:
+        dangling = _dangling_tool_calls(await self._active(session_id))
         if not dangling:
             return
-        await self.store.clear_pending(thread_id)
+        await self.store.clear_pending(session_id)
         await self.store.append_messages(
-            thread_id,
+            session_id,
             [
                 ToolResultMessage.from_content(
                     tc.id,
@@ -587,7 +595,7 @@ class AgentRunner:
 
     async def _compact(
         self,
-        thread_id: str,
+        session_id: str,
         opts: RunOptions,
         ctx: RunContext,
         *,
@@ -596,13 +604,13 @@ class AgentRunner:
     ) -> AsyncIterator[RuntimeEvent]:
         if self.compactor is None:
             return
-        active = await self.store.load_active(thread_id)
+        active = await self.store.load_active(session_id)
         if not active.tail or not self.compactor.should_compact(
             active, model=self.model, pending=pending, force=force
         ):
             return
         yield await self._emit(
-            thread_id, CompactStartEvent(thread_id=thread_id, force=force)
+            session_id, CompactStartEvent(session_id=session_id, force=force)
         )
         base_request = self._build_request((), await self._tools(opts), opts)
         record = None
@@ -613,7 +621,7 @@ class AgentRunner:
                 )
                 break
             except Exception as exc:
-                await self.observer.on_error(thread_id, exc)
+                await self.observer.on_error(session_id, exc)
                 if (
                     isinstance(exc, TransientModelError)
                     and attempt < opts.stream_retries
@@ -623,7 +631,7 @@ class AgentRunner:
                         await asyncio.sleep(delay)
                     continue
                 yield await self._emit(
-                    thread_id, CompactEndEvent(thread_id=thread_id, ok=False)
+                    session_id, CompactEndEvent(session_id=session_id, ok=False)
                 )
                 return
         if record is not None:
@@ -631,26 +639,28 @@ class AgentRunner:
                 injected_carrier = await self.context_injector.inject(
                     record.message,
                     (),
-                    self._hook_ctx("UserPromptSubmit", thread_id, (), ctx),
+                    self._hook_ctx("UserPromptSubmit", session_id, (), ctx),
                 )
                 record = replace(record, message=injected_carrier)
-            await self.store.save_compaction(thread_id, record)
+            await self.store.save_compaction(session_id, record)
             yield await self._emit(
-                thread_id,
+                session_id,
                 CompactedEvent(
                     up_to_seq=record.up_to_seq, message_id=record.message.id
                 ),
             )
         yield await self._emit(
-            thread_id,
-            CompactEndEvent(thread_id=thread_id, ok=True, compacted=record is not None),
+            session_id,
+            CompactEndEvent(
+                session_id=session_id, ok=True, compacted=record is not None
+            ),
         )
 
     # ── Main loop ──
 
     async def _run_loop(
         self,
-        thread_id: str,
+        session_id: str,
         opts: RunOptions,
         ctx: RunContext,
         *,
@@ -666,23 +676,23 @@ class AgentRunner:
 
         for _ in range(opts.max_iterations):
             if ctx.drain_token is not None and ctx.drain_token.is_draining:
-                yield await self._emit(thread_id, _turn_complete(thread_id, last))
+                yield await self._emit(session_id, _turn_complete(session_id, last))
                 return
 
             if compact_due:
                 compact_due = False
-                async for ev in self._compact(thread_id, opts, ctx, force=False):
+                async for ev in self._compact(session_id, opts, ctx, force=False):
                     yield ev
 
             tools = await self._tools(opts)
-            messages = await self._active(thread_id)
+            messages = await self._active(session_id)
             if output_retries:
                 messages.append(
                     UserMessage.synthetic(wrap_tag(REMINDER_TAG, opts.retry_prompt))
                 )
             request = self._build_request(messages, tools, opts)
 
-            await self.observer.on_model_start(thread_id, request)
+            await self.observer.on_model_start(session_id, request)
             text: list[str] = []
             thinking: list[str] = []
             completed: AssistantMessage | None = None
@@ -695,28 +705,28 @@ class AgentRunner:
                         text.append(ev.delta)
                     elif isinstance(ev, ThinkingDeltaEvent):
                         thinking.append(ev.delta)
-                    yield await self._emit(thread_id, ev)
+                    yield await self._emit(session_id, ev)
             except PromptTooLongError as err:
-                await self.observer.on_error(thread_id, err)
+                await self.observer.on_error(session_id, err)
                 if not ptl_retried:
                     compacted = False
-                    async for ev in self._compact(thread_id, opts, ctx, force=True):
+                    async for ev in self._compact(session_id, opts, ctx, force=True):
                         compacted = compacted or isinstance(ev, CompactedEvent)
                         yield ev
                     if compacted:
                         ptl_retried = True
                         continue
                 yield await self._emit(
-                    thread_id, ErrorEvent(message=str(err), code="prompt_too_long")
+                    session_id, ErrorEvent(message=str(err), code="prompt_too_long")
                 )
                 raise
             except TransientModelError as err:
-                await self.observer.on_error(thread_id, err)
+                await self.observer.on_error(session_id, err)
                 if stream_retries < opts.stream_retries:
                     stream_retries += 1
                     delay = _retry_delay(opts, stream_retries)
                     yield await self._emit(
-                        thread_id,
+                        session_id,
                         TurnRollbackEvent(
                             reason="transient_error",
                             attempt=stream_retries,
@@ -727,19 +737,19 @@ class AgentRunner:
                         await asyncio.sleep(delay)
                     continue
                 yield await self._emit(
-                    thread_id,
+                    session_id,
                     ErrorEvent(message=str(err), code=err.code or type(err).__name__),
                 )
                 raise
             except asyncio.CancelledError:
                 partial = _interrupted_reply(text, thinking, self.model.origin)
                 if partial is not None:
-                    await self.store.append_messages(thread_id, [partial])
+                    await self.store.append_messages(session_id, [partial])
                 raise
             except Exception as exc:
-                await self.observer.on_error(thread_id, exc)
+                await self.observer.on_error(session_id, exc)
                 yield await self._emit(
-                    thread_id, ErrorEvent(message=str(exc), code=type(exc).__name__)
+                    session_id, ErrorEvent(message=str(exc), code=type(exc).__name__)
                 )
                 raise
 
@@ -747,20 +757,20 @@ class AgentRunner:
                 raise ModelError("Model stream ended without a ModelCompletedEvent")
             ptl_retried = False
             stream_retries = 0
-            await self.observer.on_model_end(thread_id, completed)
+            await self.observer.on_model_end(session_id, completed)
 
             if completed.finish_reason == "length":
                 if output_retries < opts.output_retries:
                     output_retries += 1
                     yield await self._emit(
-                        thread_id, TurnRollbackEvent(reason="output_truncated")
+                        session_id, TurnRollbackEvent(reason="output_truncated")
                     )
                     continue
                 yield await self._emit(
-                    thread_id, TurnRollbackEvent(reason="output_retry_exhausted")
+                    session_id, TurnRollbackEvent(reason="output_retry_exhausted")
                 )
                 yield await self._emit(
-                    thread_id, _turn_complete(thread_id, None, completed.usage)
+                    session_id, _turn_complete(session_id, None, completed.usage)
                 )
                 return
             output_retries = 0
@@ -769,7 +779,7 @@ class AgentRunner:
                 if not malformed_retried:
                     malformed_retried = True
                     yield await self._emit(
-                        thread_id, TurnRollbackEvent(reason="malformed_tool_call")
+                        session_id, TurnRollbackEvent(reason="malformed_tool_call")
                     )
                     continue
                 completed = replace(
@@ -781,22 +791,22 @@ class AgentRunner:
 
             malformed_retried = False
             last = completed
-            await self.store.append_messages(thread_id, [completed])
+            await self.store.append_messages(session_id, [completed])
             compact_due = True
 
             if not completed.tool_calls:
-                interjection = _drain_interjections(thread_id, ctx)
+                interjection = _drain_interjections(session_id, ctx)
                 if interjection is not None:
                     await self.store.append_messages(
-                        thread_id, list(interjection.messages)
+                        session_id, list(interjection.messages)
                     )
-                    yield await self._emit(thread_id, interjection)
+                    yield await self._emit(session_id, interjection)
                     continue
                 stop = await self.hooks.dispatch_first(
                     self._hook_ctx(
                         "Stop",
-                        thread_id,
-                        await self._active(thread_id),
+                        session_id,
+                        await self._active(session_id),
                         ctx,
                         {"stop_hook_active": stop_hook_active},
                     )
@@ -805,21 +815,23 @@ class AgentRunner:
                     stop_hook_active = True
                     reason = stop.reason.strip() or "Stop blocked by hook. Continue."
                     await self.store.append_messages(
-                        thread_id,
+                        session_id,
                         [UserMessage.synthetic(wrap_tag(REMINDER_TAG, reason))],
                     )
                     continue
                 reminders = _reminders([stop])
                 if reminders:
                     stop_hook_active = True
-                    await self.store.append_messages(thread_id, reminders)
+                    await self.store.append_messages(session_id, reminders)
                     continue
-                yield await self._emit(thread_id, _turn_complete(thread_id, completed))
+                yield await self._emit(
+                    session_id, _turn_complete(session_id, completed)
+                )
                 return
 
             halted = False
             async for ev in self._run_tools(
-                thread_id,
+                session_id,
                 completed.tool_calls,
                 opts,
                 ctx,
@@ -833,8 +845,8 @@ class AgentRunner:
             post = await self.hooks.dispatch_collect(
                 self._hook_ctx(
                     "PostToolUse",
-                    thread_id,
-                    await self._active(thread_id),
+                    session_id,
+                    await self._active(session_id),
                     ctx,
                     {
                         "tool_calls": [
@@ -844,30 +856,30 @@ class AgentRunner:
                     },
                 )
             )
-            interjection = _drain_interjections(thread_id, ctx)
+            interjection = _drain_interjections(session_id, ctx)
             follow_ups = [
                 *_reminders(post),
                 *(interjection.messages if interjection is not None else ()),
             ]
             if follow_ups:
-                await self.store.append_messages(thread_id, follow_ups)
+                await self.store.append_messages(session_id, follow_ups)
             if interjection is not None:
-                yield await self._emit(thread_id, interjection)
+                yield await self._emit(session_id, interjection)
 
         yield await self._emit(
-            thread_id,
+            session_id,
             ErrorEvent(
                 message=f"Reached max_iterations ({opts.max_iterations})",
                 code="max_iterations",
             ),
         )
-        yield await self._emit(thread_id, _turn_complete(thread_id, last))
+        yield await self._emit(session_id, _turn_complete(session_id, last))
 
     # ── Tool execution ──
 
     async def _persist_tool_results(
         self,
-        thread_id: str,
+        session_id: str,
         completed: Sequence[tuple[ToolCall, ToolResult]],
         opts: RunOptions,
     ) -> AsyncIterator[RuntimeEvent]:
@@ -883,17 +895,17 @@ class AgentRunner:
             _result_message(call, res)
             for (call, _), res in zip(completed, truncated, strict=True)
         ]
-        await self.store.append_messages(thread_id, results)
+        await self.store.append_messages(session_id, results)
         for (call, _), msg in zip(completed, results, strict=True):
-            await self.observer.on_tool_end(thread_id, call, msg)
+            await self.observer.on_tool_end(session_id, call, msg)
             yield await self._emit(
-                thread_id,
+                session_id,
                 ToolCallEndEvent(tool_call_id=call.id, tool_name=call.name, result=msg),
             )
 
     async def _run_tools(
         self,
-        thread_id: str,
+        session_id: str,
         calls: Sequence[ToolCall],
         opts: RunOptions,
         ctx: RunContext,
@@ -904,7 +916,7 @@ class AgentRunner:
         """Execute a batch concurrently, persist results in call order, and emit
         RunPausedEvent for suspension or TurnEndEvent when user interaction halts the turn."""
         tool_map = {t.name: t for t in await self._tools(opts)}
-        history = tuple(await self._active(thread_id))
+        history = tuple(await self._active(session_id))
         queue: asyncio.Queue[RuntimeEvent | None] = asyncio.Queue()
 
         async def invoke_call(call: ToolCall) -> CallOutcome:
@@ -913,18 +925,18 @@ class AgentRunner:
                     tool_call_id=call.id, tool_name=call.name, arguments=call.arguments
                 )
             )
-            return await self._invoke(thread_id, call, tool_map, ctx, queue.put)
+            return await self._invoke(session_id, call, tool_map, ctx, queue.put)
 
         async def run_one(call: ToolCall) -> CallOutcome:
             if not authorized:
-                gate = await self._authorize(thread_id, call, history, ctx, queue.put)
+                gate = await self._authorize(session_id, call, history, ctx, queue.put)
                 if gate is not None:
                     return gate
             return await invoke_call(call)
 
         async def run_batched() -> list[CallOutcome]:
             gates = await asyncio.gather(
-                *(self._check_gate(thread_id, c, history, ctx) for c in calls)
+                *(self._check_gate(session_id, c, history, ctx) for c in calls)
             )
             outcomes: dict[int, CallOutcome] = {}
             approval_batch: list[tuple[int, ToolCall, _Ask]] = []
@@ -939,7 +951,7 @@ class AgentRunner:
                 idx: int, call: ToolCall, ask: _Ask
             ) -> list[tuple[int, CallOutcome]]:
                 outcome = await self._ask(
-                    ask.channel, thread_id, call, ask.request, queue.put
+                    ask.channel, session_id, call, ask.request, queue.put
                 )
                 return [
                     (idx, outcome if outcome is not None else await invoke_call(call))
@@ -981,7 +993,7 @@ class AgentRunner:
                     )
                 reply = await self._interact(
                     first_ask.channel,
-                    thread_id,
+                    session_id,
                     PendingInteraction(
                         request=req, tool_call_id=first_call.id, stage="authorize"
                     ),
@@ -1030,7 +1042,7 @@ class AgentRunner:
         task = asyncio.create_task(run_all())
         try:
             while (ev := await queue.get()) is not None:
-                yield await self._emit(thread_id, ev)
+                yield await self._emit(session_id, ev)
             outcomes = await task
         except BaseException:
             task.cancel()
@@ -1043,14 +1055,14 @@ class AgentRunner:
             if isinstance(out, _CallResult)
         ]
         async for ev in self._persist_tool_results(
-            thread_id, [(call, out.result) for call, out in completed], opts
+            session_id, [(call, out.result) for call, out in completed], opts
         ):
             yield ev
 
         pause = next((out for out in outcomes if isinstance(out, PauseSignal)), None)
         if pause is not None:
             yield await self._emit(
-                thread_id, RunPausedEvent(thread_id=thread_id, pending=pause.pending)
+                session_id, RunPausedEvent(session_id=session_id, pending=pause.pending)
             )
             return
 
@@ -1061,12 +1073,12 @@ class AgentRunner:
         )
         if stopped:
             yield await self._emit(
-                thread_id, _turn_complete(thread_id, assistant_message)
+                session_id, _turn_complete(session_id, assistant_message)
             )
 
     def _tool_ctx(
         self,
-        thread_id: str,
+        session_id: str,
         call: ToolCall,
         ctx: RunContext,
         request_interaction: Callable[
@@ -1075,7 +1087,7 @@ class AgentRunner:
         | None = None,
     ) -> ToolContext:
         return ToolContext(
-            thread_id=thread_id,
+            session_id=session_id,
             tool_call_id=call.id,
             tool_args=dict(ctx.tool_args),
             state=ctx.state,
@@ -1085,12 +1097,12 @@ class AgentRunner:
     async def _interact(
         self,
         channel: InteractionChannel,
-        thread_id: str,
+        session_id: str,
         pending: PendingInteraction,
         emit: Emit,
     ) -> InteractionResponse | PauseSignal:
         await emit(InteractionRequestedEvent(pending=pending))
-        reply = await channel.request(thread_id, pending)
+        reply = await channel.request(session_id, pending)
         if isinstance(reply, InteractionResponse):
             await emit(
                 InteractionResolvedEvent(
@@ -1101,7 +1113,7 @@ class AgentRunner:
 
     async def _check_gate(
         self,
-        thread_id: str,
+        session_id: str,
         call: ToolCall,
         history: Sequence[Message],
         ctx: RunContext,
@@ -1110,7 +1122,7 @@ class AgentRunner:
         hook = await self.hooks.dispatch_first(
             self._hook_ctx(
                 "PreToolUse",
-                thread_id,
+                session_id,
                 history,
                 ctx,
                 {
@@ -1126,7 +1138,7 @@ class AgentRunner:
             )
 
         decision = await self.authorizer.authorize(
-            call, self._tool_ctx(thread_id, call, ctx)
+            call, self._tool_ctx(session_id, call, ctx)
         )
         match decision:
             case Allow():
@@ -1149,14 +1161,14 @@ class AgentRunner:
     async def _ask(
         self,
         channel: InteractionChannel,
-        thread_id: str,
+        session_id: str,
         call: ToolCall,
         request: InteractionRequest,
         emit: Emit,
     ) -> CallOutcome | None:
         reply = await self._interact(
             channel,
-            thread_id,
+            session_id,
             PendingInteraction(
                 request=request,
                 tool_call_id=call.id,
@@ -1172,25 +1184,25 @@ class AgentRunner:
 
     async def _authorize(
         self,
-        thread_id: str,
+        session_id: str,
         call: ToolCall,
         history: Sequence[Message],
         ctx: RunContext,
         emit: Emit,
     ) -> CallOutcome | None:
         """Return None when the call may run, otherwise its final outcome."""
-        gate = await self._check_gate(thread_id, call, history, ctx)
+        gate = await self._check_gate(session_id, call, history, ctx)
         match gate:
             case None:
                 return None
             case _CallResult():
                 return gate
             case _Ask(channel=channel, request=request):
-                return await self._ask(channel, thread_id, call, request, emit)
+                return await self._ask(channel, session_id, call, request, emit)
 
     async def _invoke(
         self,
-        thread_id: str,
+        session_id: str,
         call: ToolCall,
         tool_map: dict[str, Tool],
         ctx: RunContext,
@@ -1211,7 +1223,7 @@ class AgentRunner:
             assert channel is not None
             reply = await self._interact(
                 channel,
-                thread_id,
+                session_id,
                 PendingInteraction(request=req, tool_call_id=call.id, stage="tool"),
                 emit,
             )
@@ -1221,11 +1233,11 @@ class AgentRunner:
                 stopped = True
             return reply
 
-        await self.observer.on_tool_start(thread_id, call)
+        await self.observer.on_tool_start(session_id, call)
         result = await tool.execute(
             call.arguments,
             self._tool_ctx(
-                thread_id,
+                session_id,
                 call,
                 ctx,
                 request_interaction if channel is not None else None,

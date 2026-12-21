@@ -32,7 +32,7 @@ class InProcessInteractionChannel(InteractionChannel):
         return tuple(self._pending)
 
     async def request(
-        self, thread_id: str, pending: PendingInteraction
+        self, session_id: str, pending: PendingInteraction
     ) -> InteractionResponse | PauseSignal:
         fut: asyncio.Future[InteractionResponse] = (
             asyncio.get_running_loop().create_future()
@@ -40,7 +40,7 @@ class InProcessInteractionChannel(InteractionChannel):
         self._pending[pending.interaction_id] = fut
         try:
             if self._on_request is not None:
-                await self._on_request(thread_id, pending)
+                await self._on_request(session_id, pending)
             return await fut
         finally:
             self._pending.pop(pending.interaction_id, None)

@@ -20,7 +20,7 @@ TOOL_FILTERED_EVENTS: frozenset[HookEvent] = frozenset({"PreToolUse", "PostToolU
 @dataclass(frozen=True)
 class HookContext:
     event: HookEvent
-    thread_id: str
+    session_id: str
     messages: tuple[Message, ...] = ()
     payload: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)

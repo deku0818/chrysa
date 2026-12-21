@@ -574,7 +574,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     store = InMemorySessionStore()
     runner = AgentRunner(model=model, store=store, tools=[step_tool])
     res = await runner.run_to_completion(
-        "t-inb", "start", context=RunContext(thread_id="t-inb", inbox=inbox)
+        "t-inb", "start", context=RunContext(session_id="t-inb", inbox=inbox)
     )
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "Included X!"
@@ -593,7 +593,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     model_drain = FakeModelClient([ScriptedTurn(text="never reached")])
     runner_d = AgentRunner(model=model_drain)
     res_d = await runner_d.run_to_completion(
-        "t-dr", "hi", context=RunContext(thread_id="t-dr", drain_token=drain)
+        "t-dr", "hi", context=RunContext(session_id="t-dr", drain_token=drain)
     )
     assert res_d.drained is True
     assert len(model_drain.requests) == 0
@@ -705,7 +705,7 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
         compactor=ThresholdCompactor(threshold=0.8),
         default_options=RunOptions(output_retries=2, retry_prompt="LIMIT_REMINDER"),
     )
-    ctx = RunContext(thread_id="t-re", workspace="/repo/chrysa")
+    ctx = RunContext(session_id="t-re", workspace="/repo/chrysa")
     await runner.run_to_completion("t-re", "u1", context=ctx)
     r2 = await runner.run_to_completion("t-re", "u2", context=ctx)
     assert r2.assistant_message is not None
@@ -728,7 +728,7 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
 
     class _Obs(NullObserver):
         async def on_tool_end(
-            self, thread_id: str, call: ToolCall, result: ToolResultMessage
+            self, session_id: str, call: ToolCall, result: ToolResultMessage
         ) -> None:
             ended.append(f"{call.id}:{result.meta.get('truncated', False)}")
 
@@ -1152,7 +1152,7 @@ async def test_stop_hook_active_flag_and_run_none_continuation() -> None:
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "final"
 
-    # run(thread_id, None) continues from persisted history without adding a duplicate UserMessage.
+    # run(session_id, None) continues from persisted history without adding a duplicate UserMessage.
     plain_runner = AgentRunner(
         model=FakeModelClient([ScriptedTurn(text="cont")]), store=runner.store
     )

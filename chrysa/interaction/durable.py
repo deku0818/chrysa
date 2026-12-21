@@ -20,7 +20,7 @@ class DurableInteractionChannel(InteractionChannel):
         self._store = store
 
     async def request(
-        self, thread_id: str, pending: PendingInteraction
+        self, session_id: str, pending: PendingInteraction
     ) -> InteractionResponse | PauseSignal:
-        await self._store.save_pending(thread_id, pending)
+        await self._store.save_pending(session_id, pending)
         return PauseSignal(pending)

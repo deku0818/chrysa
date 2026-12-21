@@ -14,7 +14,7 @@ from chrysa.types.messages import (
 
 @dataclass(frozen=True)
 class TurnStartEvent:
-    thread_id: str
+    session_id: str
     user_message_id: str
 
 
@@ -68,7 +68,7 @@ class UsageEvent:
 
 @dataclass(frozen=True)
 class CompactStartEvent:
-    thread_id: str
+    session_id: str
     force: bool = False
 
 
@@ -80,7 +80,7 @@ class CompactedEvent:
 
 @dataclass(frozen=True)
 class CompactEndEvent:
-    thread_id: str
+    session_id: str
     ok: bool
     compacted: bool = False
 
@@ -98,7 +98,7 @@ class InteractionResolvedEvent:
 
 @dataclass(frozen=True)
 class InterjectionEvent:
-    thread_id: str
+    session_id: str
     messages: tuple[UserMessage, ...]
 
 
@@ -111,13 +111,13 @@ class TurnRollbackEvent:
 
 @dataclass(frozen=True)
 class RunPausedEvent:
-    thread_id: str
+    session_id: str
     pending: PendingInteraction
 
 
 @dataclass(frozen=True)
 class TurnEndEvent:
-    thread_id: str
+    session_id: str
     assistant_message: AssistantMessage | None = None
     usage: Usage | None = None
 

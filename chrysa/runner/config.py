@@ -61,7 +61,7 @@ class Inbox:
 
 @dataclass
 class RunContext:
-    thread_id: str
+    session_id: str
     workspace: str = ""
     tool_args: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
@@ -95,7 +95,7 @@ class RunOptions:
 
 @dataclass(frozen=True)
 class RunResult:
-    thread_id: str
+    session_id: str
     assistant_message: AssistantMessage | None = None
     paused: PendingInteraction | None = None
     drained: bool = False
