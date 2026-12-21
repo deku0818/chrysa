@@ -74,6 +74,8 @@ class RunOptions:
     system_prompt: str | None = None
     max_iterations: int = 50
     output_retries: int = 4
+    stream_retries: int = 0
+    stream_retry_delay: float = 1.0
     retry_prompt: str = DEFAULT_RETRY_PROMPT
     tool_max_bytes: int = 64_000
     round_max_bytes: int | None = 200_000
@@ -88,6 +90,7 @@ class RunOptions:
     provider_options: dict[str, Any] = field(default_factory=dict)
     enabled_tools: tuple[str, ...] | None = None
     disabled_tools: tuple[str, ...] | None = None
+    batch_tool_approvals: bool = False
 
 
 @dataclass(frozen=True)

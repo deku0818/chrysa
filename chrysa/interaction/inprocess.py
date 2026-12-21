@@ -52,10 +52,17 @@ class InProcessInteractionChannel(InteractionChannel):
         fut.set_result(response)
         return True
 
-    def cancel(self, interaction_id: str, *, decision: str = "cancel") -> bool:
+    def cancel(
+        self, interaction_id: str, *, decision: str = "cancel", stop: bool = True
+    ) -> bool:
         return self.resolve(
-            InteractionResponse(interaction_id=interaction_id, decision=decision)
+            InteractionResponse(
+                interaction_id=interaction_id, decision=decision, stop=stop
+            )
         )
 
-    def cancel_all(self, *, decision: str = "cancel") -> int:
-        return sum(self.cancel(iid, decision=decision) for iid in list(self._pending))
+    def cancel_all(self, *, decision: str = "cancel", stop: bool = True) -> int:
+        return sum(
+            self.cancel(iid, decision=decision, stop=stop)
+            for iid in list(self._pending)
+        )

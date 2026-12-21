@@ -51,7 +51,7 @@ extend-exclude = ["*.md", "website"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "ASYNC", "RUF"]
-ignore = ["E501"]
+ignore = ["E501", "RUF001"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["chrysa"]

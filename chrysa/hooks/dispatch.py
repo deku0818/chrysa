@@ -67,22 +67,34 @@ class CallableHook:
 
 
 class ShellHook:
-    def __init__(self, command: str | list[str], *, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        command: str | list[str],
+        *,
+        timeout: float = 15.0,
+        cwd: str | None = None,
+    ) -> None:
         self.command = command
         self.timeout = timeout
+        self.cwd = cwd
 
     async def _spawn(self) -> asyncio.subprocess.Process:
-        pipes = {
+        pipes: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
         }
+        if self.cwd is not None:
+            pipes["cwd"] = self.cwd
         if isinstance(self.command, str):
             return await asyncio.create_subprocess_shell(self.command, **pipes)
         return await asyncio.create_subprocess_exec(*self.command, **pipes)
 
+    def build_input(self, ctx: HookContext) -> dict[str, Any]:
+        return _build_wire_input(ctx)
+
     async def execute(self, ctx: HookContext) -> HookResult:
-        payload_bytes = json.dumps(_build_wire_input(ctx), ensure_ascii=False).encode(
+        payload_bytes = json.dumps(self.build_input(ctx), ensure_ascii=False).encode(
             "utf-8"
         )
         proc = await self._spawn()
@@ -168,6 +180,8 @@ class HookRegistry:
             res = await executor.execute(ctx)
             if res is not None:
                 results.append(res)
+                if isinstance(res, HookBlock):
+                    break
         return results
 
     async def dispatch_first(self, ctx: HookContext) -> HookResult:

@@ -22,6 +22,7 @@ from chrysa.llm.base import (
     PromptTooLongError,
     RateLimitError,
     ToolSpec,
+    TransientModelError,
 )
 from chrysa.types.messages import DocumentBlock, ImageBlock, Message, Usage
 
@@ -49,6 +50,31 @@ class PendingCall:
         return parse_json_args("".join(self.args))
 
 
+_TRANSIENT_EXC_NAMES = frozenset(
+    {
+        "RemoteProtocolError",
+        "ConnectError",
+        "ReadError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteError",
+    }
+)
+
+
+def _is_transient_transport(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (ConnectionError, TimeoutError)):
+            return True
+        if type(cur).__name__ in _TRANSIENT_EXC_NAMES:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def translate_exception(exc: Exception) -> ModelError:
     if isinstance(exc, ContextLengthExceededError):
         return PromptTooLongError(str(exc), code="context_length_exceeded")
@@ -56,6 +82,8 @@ def translate_exception(exc: Exception) -> ModelError:
         return RateLimitError(str(exc), code="rate_limit")
     if isinstance(exc, AnyLLMAuthError):
         return AuthenticationError(str(exc), code="authentication")
+    if _is_transient_transport(exc):
+        return TransientModelError(str(exc), code=type(exc).__name__)
     if isinstance(exc, AnyLLMError):
         msg = str(exc)
         low = msg.lower()
@@ -66,7 +94,7 @@ def translate_exception(exc: Exception) -> ModelError:
         ):
             return PromptTooLongError(msg, code="context_length_exceeded")
         return ModelError(msg, code=type(exc).__name__)
-    return ModelError(str(exc))
+    return ModelError(str(exc), code=type(exc).__name__)
 
 
 def extract_usage(raw_usage: Any) -> Usage:
@@ -187,6 +215,28 @@ def tools_wire(
     out = [encode(t) for t in request.tools]
     out.extend(deepcopy(bt) for bt in request.builtin_tools)
     return out or None
+
+
+def extract_sources(items: Any) -> tuple[dict[str, str], ...]:
+    if not items or isinstance(items, (str, bytes, dict)):
+        return ()
+    seen: set[str] = set()
+    sources: list[dict[str, str]] = []
+    for item in items:
+        url = item.get("url") if isinstance(item, dict) else getattr(item, "url", None)
+        if not url:
+            continue
+        url_str = str(url).strip()
+        if not url_str or url_str in seen:
+            continue
+        seen.add(url_str)
+        title = (
+            item.get("title")
+            if isinstance(item, dict)
+            else getattr(item, "title", None)
+        )
+        sources.append({"title": str(title or ""), "url": url_str})
+    return tuple(sources)
 
 
 def request_options(request: ModelRequest) -> dict[str, Any]:

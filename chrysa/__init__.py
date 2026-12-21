@@ -47,6 +47,7 @@ from chrysa.llm import (
     PromptTooLongError,
     RateLimitError,
     ToolSpec,
+    TransientModelError,
 )
 from chrysa.mcp import HttpServer, MCPPool, MCPServerConfig, MCPSession, StdioServer
 from chrysa.observability import (
@@ -103,6 +104,7 @@ from chrysa.types import (
     ContentBlock,
     DocumentBlock,
     ImageBlock,
+    InterjectionEvent,
     Message,
     RuntimeEvent,
     ServerToolResultBlock,
@@ -173,6 +175,7 @@ __all__ = [
     "InteractionRequest",
     "InteractionResponse",
     "InteractionStage",
+    "InterjectionEvent",
     "JsonCodec",
     "LoggingObserver",
     "MCPPool",
@@ -217,6 +220,7 @@ __all__ = [
     "ToolResult",
     "ToolResultMessage",
     "ToolSpec",
+    "TransientModelError",
     "Usage",
     "UserMessage",
     "__version__",

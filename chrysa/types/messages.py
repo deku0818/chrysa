@@ -120,13 +120,17 @@ class UserMessage:
         content: str | Sequence[ContentBlock],
         *,
         injected: str | Sequence[ContentBlock] = (),
+        id: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> UserMessage:
-        return cls(
-            content=_normalize_blocks(content),
-            injected=_normalize_blocks(injected),
-            meta=dict(meta or {}),
-        )
+        kwargs: dict[str, Any] = {
+            "content": _normalize_blocks(content),
+            "injected": _normalize_blocks(injected),
+            "meta": dict(meta or {}),
+        }
+        if id is not None:
+            kwargs["id"] = id
+        return cls(**kwargs)
 
     @classmethod
     def synthetic(cls, text: str, meta: dict[str, Any] | None = None) -> UserMessage:

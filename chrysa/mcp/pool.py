@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, TextIO
 
+import anyio
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
@@ -16,7 +17,17 @@ from chrysa.tools.base import Tool, ToolContext, ToolResult
 def _is_connection_lost(exc: Exception) -> bool:
     if isinstance(exc, McpError):
         return exc.error.code == CONNECTION_CLOSED
-    return isinstance(exc, (EOFError, BrokenPipeError, ConnectionError))
+    return isinstance(
+        exc,
+        (
+            EOFError,
+            BrokenPipeError,
+            ConnectionError,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+            anyio.EndOfStream,
+        ),
+    )
 
 
 class MCPPool:
@@ -62,12 +73,17 @@ class MCPPool:
             await session.aclose()
 
     def _inject_tool_args(
-        self, tool_name: str, args: dict[str, Any], ctx: ToolContext
+        self,
+        server_name: str,
+        tool_name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
     ) -> dict[str, Any]:
+        namespaced = f"mcp__{server_name}__{tool_name}"
         injected = {
             param: ctx.tool_args[param]
             for param, tools in self._tool_arg_mappings.items()
-            if tool_name in tools and param in ctx.tool_args
+            if (tool_name in tools or namespaced in tools) and param in ctx.tool_args
         }
         return {**args, **injected}
 
@@ -78,7 +94,7 @@ class MCPPool:
         args: dict[str, Any],
         ctx: ToolContext,
     ) -> ToolResult:
-        effective_args = self._inject_tool_args(tool_name, args, ctx)
+        effective_args = self._inject_tool_args(config.name, tool_name, args, ctx)
         async with self._session(config) as session:
             try:
                 return await session.call_tool(tool_name, effective_args)
@@ -88,7 +104,7 @@ class MCPPool:
                 await session.aclose()
                 return await session.call_tool(tool_name, effective_args)
 
-    async def _load_server_tools(self, config: MCPServerConfig) -> list[Tool]:
+    async def load_server(self, config: MCPServerConfig) -> list[Tool]:
         async with self._session(config) as session:
             raw_tools = await session.list_raw_tools()
 
@@ -101,7 +117,7 @@ class MCPPool:
 
     async def get_tools(self, names: Sequence[str] | None = None) -> list[Tool]:
         results = await asyncio.gather(
-            *(self._load_server_tools(cfg) for cfg in self._configs.values()),
+            *(self.load_server(cfg) for cfg in self._configs.values()),
             return_exceptions=True,
         )
         allowed = set(names) if names is not None else None

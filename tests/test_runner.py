@@ -7,6 +7,7 @@ import pytest
 
 from chrysa.compact import ThresholdCompactor
 from chrysa.hooks import (
+    CallableHook,
     ContextInjector,
     HookAdditionalContext,
     HookBlock,
@@ -23,7 +24,7 @@ from chrysa.interaction import (
     InteractionResponse,
     PauseSignal,
 )
-from chrysa.llm import PromptTooLongError
+from chrysa.llm import PromptTooLongError, TransientModelError
 from chrysa.observability import NullObserver
 from chrysa.runner import AgentRunner, DrainToken, Inbox, RunContext, RunOptions
 from chrysa.stores import InMemorySessionStore, SqliteSessionStore
@@ -36,6 +37,8 @@ from chrysa.types import (
     CompactStartEvent,
     ImageBlock,
     InteractionRequestedEvent,
+    InterjectionEvent,
+    PendingInteraction,
     RunPausedEvent,
     TextBlock,
     TextDeltaEvent,
@@ -243,7 +246,7 @@ async def test_durable_pause_and_resume_across_approval_and_ask(tmp_path: Path) 
 
 async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
     store = InMemorySessionStore()
-    compactor = ThresholdCompactor(token_threshold=100_000, keep_recent=2)
+    compactor = ThresholdCompactor(threshold=0.8)
 
     @tool
     def ping() -> str:
@@ -253,13 +256,12 @@ async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
         [
             ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
             ScriptedTurn(text="r2", usage=Usage(input_tokens=20, output_tokens=5)),
-            # Turn 3 triggers PTL -> runner forces compaction -> compact call -> retried reply
             ScriptedTurn(error=PromptTooLongError("context window exceeded")),
             ScriptedTurn(text="Compacted turns 1 and 2."),
             ScriptedTurn(text="r3 after compact"),
-            # Offline runner.compact() call
             ScriptedTurn(text="Offline compact summary."),
-        ]
+        ],
+        context_window=200_000,
     )
     runner = AgentRunner(
         model=model,
@@ -279,54 +281,39 @@ async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
     assert any(isinstance(e, CompactedEvent) for e in r3.events)
     assert any(isinstance(e, CompactEndEvent) and e.ok is True for e in r3.events)
 
-    # Compaction call (index 3) strictly reused the main loop's system prompt and tools.
     compact_req = model.requests[3]
     assert compact_req.system_prompt == "SYS-PREFIX"
     assert [t.name for t in compact_req.tools] == ["ping"]
 
-    # The retried request starts with the compact carrier and masks the usage of
-    # retained pre-compaction messages, while full history keeps all 6 messages.
     retried = model.requests[4].messages
+    assert len(retried) == 1
     assert text_content(retried[0]) == ""
     assert wire_text(retried[0]).startswith("<compact>")
-    r2_retained = [
-        m
-        for m in retried
-        if isinstance(m, AssistantMessage) and text_content(m) == "r2"
-    ]
-    assert len(r2_retained) == 1
-    assert r2_retained[0].usage is None
     full_page = await store.page_history("t-ptl", limit=20)
     assert len(full_page.messages) == 6
 
-    # Offline compaction API works outside a turn.
     offline_ev = await runner.compact("t-ptl")
     assert offline_ev is not None
     assert isinstance(offline_ev, CompactedEvent)
     active2 = await store.load_active("t-ptl")
     assert active2.compaction is not None
+    assert active2.tail == ()
     assert "Offline compact summary." in wire_text(active2.compaction.message)
 
 
 async def test_compaction_ptl_fallback_and_empty_rejection() -> None:
     store = InMemorySessionStore()
-    compactor = ThresholdCompactor(
-        token_threshold=50, keep_recent=1, ptl_retries=3, drop_ratio=0.5
-    )
+    compactor = ThresholdCompactor(threshold=0.5, ptl_retries=3, drop_ratio=0.5)
     model = FakeModelClient(
         [
             ScriptedTurn(text="a1", usage=Usage(input_tokens=10, output_tokens=5)),
             ScriptedTurn(text="a2", usage=Usage(input_tokens=60, output_tokens=5)),
-            # Pre-turn online compact:
-            # 1) original messages (with image) -> PTL
             ScriptedTurn(error=PromptTooLongError("too long with image")),
-            # 2) media-stripped messages -> PTL
             ScriptedTurn(error=PromptTooLongError("still too long")),
-            # 3) head round dropped -> succeeds
             ScriptedTurn(text="Trimmed compact."),
-            # Main turn 3 response
             ScriptedTurn(text="a3"),
-        ]
+        ],
+        context_window=100,
     )
     runner = AgentRunner(model=model, store=store, compactor=compactor)
 
@@ -344,27 +331,27 @@ async def test_compaction_ptl_fallback_and_empty_rejection() -> None:
 
     assert r3.assistant_message is not None
     assert text_content(r3.assistant_message) == "a3"
-    # Attempt 1 kept image; attempt 2 stripped image; attempt 3 dropped head round.
     assert any(isinstance(b, ImageBlock) for b in model.requests[2].messages[0].content)
     assert not any(
         isinstance(b, ImageBlock) for b in model.requests[3].messages[0].content
     )
     assert len(model.requests[4].messages) < len(model.requests[3].messages)
+    assert isinstance(model.requests[4].messages[0], UserMessage)
 
-    # Empty compact output fails gracefully online: emits CompactEndEvent(ok=False) and continues.
     store2 = InMemorySessionStore()
     model2 = FakeModelClient(
         [
             ScriptedTurn(text="b1", usage=Usage(input_tokens=10, output_tokens=5)),
             ScriptedTurn(text="b2", usage=Usage(input_tokens=60, output_tokens=5)),
-            ScriptedTurn(text="   "),  # invalid empty compact
+            ScriptedTurn(text="   "),
             ScriptedTurn(text="b3 still works"),
-        ]
+        ],
+        context_window=100,
     )
     runner2 = AgentRunner(
         model=model2,
         store=store2,
-        compactor=ThresholdCompactor(token_threshold=50, keep_recent=0),
+        compactor=ThresholdCompactor(threshold=0.5),
     )
     await runner2.run_to_completion("t-empty", "u1")
     await runner2.run_to_completion("t-empty", "u2")
@@ -613,10 +600,15 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     )
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "Included X!"
-    # The interjection was delivered to the second model call.
+    # The interjection was delivered to the second model call and emitted InterjectionEvent.
     assert any(
         text_content(m) == "Wait, also include X" for m in model.requests[1].messages
     )
+    interj_events = [e for e in res.events if isinstance(e, InterjectionEvent)]
+    assert len(interj_events) == 1
+    assert [text_content(m) for m in interj_events[0].messages] == [
+        "Wait, also include X"
+    ]
 
     # Drain stops before next model call cleanly.
     drain.request_drain("server_restart")
@@ -710,7 +702,6 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     class _WsProvider:
         key = "env"
         tag = "env"
-        every = 0
 
         async def provide(self, ctx: HookContext) -> str | None:
             return f"workspace: {ctx.payload.get('workspace', '')}"
@@ -719,23 +710,21 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     model = FakeModelClient(
         [
             ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
-            # Turn 2 triggers mid-loop PTL -> compacts -> rebuilds <env> with workspace
             ScriptedTurn(error=PromptTooLongError("too long")),
             ScriptedTurn(text="Compacted r1."),
-            # Retried reply hits length -> output_retries=1
             ScriptedTurn(text="half", finish_reason="length"),
-            # Next attempt finishes normally but has a malformed tool call (must reset output_retries!)
             ScriptedTurn(
                 tool_calls=(ToolCall(id="", name="bad"),), finish_reason="tool_calls"
             ),
             ScriptedTurn(text="clean final"),
-        ]
+        ],
+        context_window=200_000,
     )
     runner = AgentRunner(
         model=model,
         store=store,
         context_injector=ContextInjector([_WsProvider()]),
-        compactor=ThresholdCompactor(token_threshold=100_000, keep_recent=1),
+        compactor=ThresholdCompactor(threshold=0.8),
         default_options=RunOptions(output_retries=2, retry_prompt="LIMIT_REMINDER"),
     )
     ctx = RunContext(thread_id="t-re", workspace="/repo/chrysa")
@@ -744,13 +733,14 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     assert r2.assistant_message is not None
     assert text_content(r2.assistant_message) == "clean final"
 
-    # Rebuilt user message kept human content pure and injected workspace properly.
-    rebuilt_user = model.requests[3].messages[-1]
-    assert isinstance(rebuilt_user, UserMessage)
-    assert text_content(rebuilt_user) == "u2"
-    assert "workspace: /repo/chrysa" in wire_text(rebuilt_user)
+    assert len(model.requests[3].messages) == 1
+    carrier = model.requests[3].messages[0]
+    assert isinstance(carrier, UserMessage)
+    carrier_wire = wire_text(carrier)
+    assert "workspace: /repo/chrysa" in carrier_wire
+    assert "<compact>" in carrier_wire
+    assert carrier_wire.index("<env>") < carrier_wire.index("<compact>")
 
-    # Request 4 (after length) had LIMIT_REMINDER; Request 5 (after malformed call) must NOT!
     assert "LIMIT_REMINDER" in wire_text(model.requests[4].messages[-1])
     assert "LIMIT_REMINDER" not in wire_text(model.requests[5].messages[-1])
 
@@ -810,3 +800,709 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
         )
     ]
     assert ended == ["c_ask:True"]
+
+
+async def test_inprocess_rejection_and_stop_turn_semantics() -> None:
+    executed: list[str] = []
+
+    @tool
+    async def safe_tool() -> str:
+        executed.append("safe")
+        return "safe-ok"
+
+    @tool
+    async def guarded_tool() -> str:
+        executed.append("guarded")
+        return "guarded-ok"
+
+    @tool
+    async def ask_tool(ctx: ToolContext) -> str:
+        assert ctx.request_interaction is not None
+        reply = await ctx.request_interaction(
+            InteractionRequest(kind="ask", payload={"q": "proceed?"})
+        )
+        return "" if isinstance(reply, PauseSignal) else reply.decision
+
+    class _Auth:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            if call.name == "guarded_tool":
+                return Ask(InteractionRequest(kind="tool_approval"))
+            return Allow()
+
+    # 1. Single guarded call rejected by user -> ends turn without re-invoking model.
+    ch1 = InProcessInteractionChannel()
+    m1 = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="g1", name="guarded_tool", arguments={}),)
+            ),
+            ScriptedTurn(text="should not run"),
+        ]
+    )
+    r1 = AgentRunner(m1, tools=[guarded_tool], authorizer=_Auth(), interaction=ch1)
+    evs1: list[object] = []
+
+    async def _run1() -> None:
+        async for ev in r1.run("t-rej-only", "run guarded"):
+            evs1.append(ev)
+            if isinstance(ev, InteractionRequestedEvent):
+                ch1.resolve(
+                    InteractionResponse(
+                        interaction_id=ev.pending.interaction_id, decision="reject"
+                    )
+                )
+
+    await _run1()
+    assert len(m1.requests) == 1
+    assert any(isinstance(e, TurnEndEvent) for e in evs1)
+    assert executed == []
+
+    # 2. Mixed batch [guarded, safe]: rejecting guarded (stop=False) still lets safe run
+    #    and sends both results back to the model in call order.
+    ch2 = InProcessInteractionChannel()
+    m2 = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="g2", name="guarded_tool", arguments={}),
+                    ToolCall(id="s2", name="safe_tool", arguments={}),
+                )
+            ),
+            ScriptedTurn(text="continued after mixed batch"),
+        ]
+    )
+    r2 = AgentRunner(
+        m2, tools=[guarded_tool, safe_tool], authorizer=_Auth(), interaction=ch2
+    )
+    evs2: list[object] = []
+
+    async for ev in r2.run("t-rej-mixed", "run both"):
+        evs2.append(ev)
+        if isinstance(ev, InteractionRequestedEvent):
+            ch2.resolve(
+                InteractionResponse(
+                    interaction_id=ev.pending.interaction_id, decision="reject"
+                )
+            )
+
+    assert executed == ["safe"]
+    assert len(m2.requests) == 2
+    end2 = next(e for e in evs2 if isinstance(e, TurnEndEvent))
+    assert end2.assistant_message is not None
+    assert text_content(end2.assistant_message) == "continued after mixed batch"
+    tool_ids2 = [
+        m.tool_call_id
+        for m in m2.requests[1].messages
+        if isinstance(m, ToolResultMessage)
+    ]
+    assert tool_ids2 == ["g2", "s2"]
+
+    # 3. Mixed batch with cancel_all() (stop=True) halts the turn even though safe ran.
+    executed.clear()
+    ch3 = InProcessInteractionChannel()
+    m3 = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="g3", name="guarded_tool", arguments={}),
+                    ToolCall(id="s3", name="safe_tool", arguments={}),
+                )
+            ),
+            ScriptedTurn(text="should not run"),
+        ]
+    )
+    r3 = AgentRunner(
+        m3, tools=[guarded_tool, safe_tool], authorizer=_Auth(), interaction=ch3
+    )
+    evs3: list[object] = []
+
+    async for ev in r3.run("t-stop-mixed", "run both"):
+        evs3.append(ev)
+        if isinstance(ev, InteractionRequestedEvent):
+            ch3.cancel_all()
+
+    assert executed == ["safe"]
+    assert len(m3.requests) == 1
+    assert any(isinstance(e, TurnEndEvent) for e in evs3)
+    stored3 = [
+        s.message
+        for s in await r3.store.get_messages("t-stop-mixed")
+        if isinstance(s.message, ToolResultMessage)
+    ]
+    assert [m.tool_call_id for m in stored3] == ["g3", "s3"]
+
+    # 4. Tool-stage interaction cancelled via cancel_all() halts turn cleanly.
+    ch4 = InProcessInteractionChannel()
+    m4 = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="a1", name="ask_tool", arguments={}),)
+            ),
+            ScriptedTurn(text="should not run"),
+        ]
+    )
+    r4 = AgentRunner(m4, tools=[ask_tool], interaction=ch4)
+    evs4: list[object] = []
+    async for ev in r4.run("t-stop-ask", "ask"):
+        evs4.append(ev)
+        if isinstance(ev, InteractionRequestedEvent):
+            ch4.cancel_all()
+    assert len(m4.requests) == 1
+    assert any(isinstance(e, TurnEndEvent) for e in evs4)
+
+
+async def test_durable_resume_stop_clears_pending_and_fills_dangling() -> None:
+    store = InMemorySessionStore()
+    channel = DurableInteractionChannel(store)
+
+    @tool
+    def op(x: int) -> str:
+        return str(x)
+
+    class _AskAll:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            return Ask(
+                InteractionRequest(kind="tool_approval", payload={"id": call.id})
+            )
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="c1", name="op", arguments={"x": 1}),
+                    ToolCall(id="c2", name="op", arguments={"x": 2}),
+                )
+            ),
+            ScriptedTurn(text="should not run"),
+        ]
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[op],
+        authorizer=_AskAll(),
+        interaction=channel,
+    )
+    r1 = await runner.run_to_completion("t-dur-stop", "run ops")
+    assert r1.paused is not None
+    assert len(await store.list_pending("t-dur-stop")) == 2
+
+    res = await runner.resume_to_completion(
+        "t-dur-stop",
+        r1.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=r1.paused.interaction_id,
+            decision="cancel",
+            data={"reason": "User stopped turn."},
+            stop=True,
+        ),
+    )
+    assert res.paused is None
+    assert len(model.requests) == 1
+    assert await store.list_pending("t-dur-stop") == []
+    assert any(isinstance(e, TurnEndEvent) for e in res.events)
+    tool_msgs = [
+        s.message
+        for s in await store.get_messages("t-dur-stop")
+        if isinstance(s.message, ToolResultMessage)
+    ]
+    assert [m.tool_call_id for m in tool_msgs] == ["c1", "c2"]
+    assert all(m.is_error for m in tool_msgs)
+    assert text_content(tool_msgs[0]) == "User stopped turn."
+
+
+async def test_stop_hook_block_continues_loop() -> None:
+    model = FakeModelClient([ScriptedTurn(text="draft"), ScriptedTurn(text="finished")])
+    hooks = HookRegistry()
+    calls = {"n": 0}
+
+    def stop_hook(ctx: HookContext):
+        calls["n"] += 1
+        return HookBlock("Need verification") if calls["n"] == 1 else None
+
+    hooks.register("Stop", stop_hook)
+    runner = AgentRunner(model=model, hooks=hooks)
+    res = await runner.run_to_completion("t-stop-block", "go")
+    assert len(model.requests) == 2
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "finished"
+
+
+async def test_transient_stream_error_retries_without_duplicating_user_message() -> (
+    None
+):
+    from chrysa.llm.base import (
+        BaseModelClient,
+        ModelCompletedEvent,
+        TransientModelError,
+    )
+
+    class _TransientOnce(BaseModelClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @property
+        def origin(self) -> tuple[str, ...]:
+            return ("fake", "transient")
+
+        async def stream(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                raise TransientModelError("reset", code="ReadError")
+            yield TextDeltaEvent(delta="ok")
+            yield ModelCompletedEvent(
+                message=AssistantMessage(content=(TextBlock("ok"),), origin=self.origin)
+            )
+
+    model = _TransientOnce()
+    runner = AgentRunner(
+        model=model,
+        default_options=RunOptions(stream_retries=2, stream_retry_delay=0.0),
+    )
+    res = await runner.run_to_completion("t-transient", "hello")
+    assert model.calls == 2
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "ok"
+    user_msgs = [
+        s.message
+        for s in await runner.store.get_messages("t-transient")
+        if isinstance(s.message, UserMessage)
+    ]
+    assert len(user_msgs) == 1
+    assert any(
+        isinstance(e, TurnRollbackEvent) and e.reason == "transient_error"
+        for e in res.events
+    )
+
+
+async def test_run_accepts_batch_user_messages() -> None:
+    model = FakeModelClient([ScriptedTurn(text="seen both")])
+    runner = AgentRunner(model=model)
+    m1 = UserMessage.from_content("first", id="u1")
+    m2 = UserMessage.from_content("second", id="u2")
+    res = await runner.run_to_completion("t-batch", [m1, m2])
+    assert len(model.requests) == 1
+    sent_users = [m for m in model.requests[0].messages if isinstance(m, UserMessage)]
+    assert [m.id for m in sent_users] == ["u1", "u2"]
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "seen both"
+
+
+async def test_batch_tool_approvals_merges_and_applies_per_call_decisions() -> None:
+    executed: list[str] = []
+
+    @tool
+    def run_cmd(cmd: str) -> str:
+        executed.append(cmd)
+        return f"ran:{cmd}"
+
+    @tool
+    def safe_read(path: str) -> str:
+        executed.append(f"read:{path}")
+        return f"content:{path}"
+
+    class _Auth:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            if call.name == "safe_read":
+                return Allow()
+            return Ask(
+                InteractionRequest(
+                    kind="tool_approval",
+                    payload={
+                        "type": "tool_approval",
+                        "tool_calls": [
+                            {"id": call.id, "name": call.name, "args": call.arguments}
+                        ],
+                    },
+                )
+            )
+
+    channel = InProcessInteractionChannel()
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="c1", name="run_cmd", arguments={"cmd": "a"}),
+                    ToolCall(id="c2", name="safe_read", arguments={"path": "x"}),
+                    ToolCall(id="c3", name="run_cmd", arguments={"cmd": "b"}),
+                )
+            ),
+            ScriptedTurn(text="done"),
+        ]
+    )
+    runner = AgentRunner(
+        model=model,
+        tools=[run_cmd, safe_read],
+        authorizer=_Auth(),
+        interaction=channel,
+        default_options=RunOptions(batch_tool_approvals=True),
+    )
+
+    seen_requests: list[PendingInteraction] = []
+    async for ev in runner.run("t-batch-appr", "run three"):
+        if isinstance(ev, InteractionRequestedEvent):
+            seen_requests.append(ev.pending)
+            channel.resolve(
+                InteractionResponse(
+                    interaction_id=ev.pending.interaction_id,
+                    decision="approve",
+                    data={"decisions": ["approve", "reject"], "reason": "no b"},
+                )
+            )
+
+    assert len(seen_requests) == 1
+    assert [tc["id"] for tc in seen_requests[0].request.payload["tool_calls"]] == [
+        "c1",
+        "c3",
+    ]
+    assert set(executed) == {"read:x", "a"}
+    tool_msgs = [
+        s.message
+        for s in await runner.store.get_messages("t-batch-appr")
+        if isinstance(s.message, ToolResultMessage)
+    ]
+    assert [m.tool_call_id for m in tool_msgs] == ["c1", "c2", "c3"]
+    assert tool_msgs[0].is_error is False
+    assert tool_msgs[1].is_error is False
+    assert tool_msgs[2].is_error is True and "no b" in text_content(tool_msgs[2])
+
+
+async def test_stop_hook_active_flag_and_run_none_continuation() -> None:
+    seen_flags: list[bool] = []
+    hooks = HookRegistry()
+
+    def _stop(ctx: HookContext):
+        seen_flags.append(bool(ctx.payload.get("stop_hook_active")))
+        if not ctx.payload.get("stop_hook_active"):
+            return HookBlock(reason="keep going once")
+        return None
+
+    hooks.register("Stop", CallableHook(_stop))
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="draft"),
+            ScriptedTurn(text="final"),
+            ScriptedTurn(text="cont"),
+        ]
+    )
+    runner = AgentRunner(model=model, hooks=hooks)
+    res = await runner.run_to_completion("t-stop-flag", "hi")
+    assert seen_flags == [False, True]
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "final"
+
+    # run(thread_id, None) continues from persisted history without adding a duplicate UserMessage.
+    plain_runner = AgentRunner(
+        model=FakeModelClient([ScriptedTurn(text="cont")]), store=runner.store
+    )
+    before_users = [
+        s.message
+        for s in await runner.store.get_messages("t-stop-flag")
+        if isinstance(s.message, UserMessage)
+    ]
+    events = [e async for e in plain_runner.run("t-stop-flag", None)]
+    after_users = [
+        s.message
+        for s in await runner.store.get_messages("t-stop-flag")
+        if isinstance(s.message, UserMessage)
+    ]
+    assert len(after_users) == len(before_users)
+    assert any(isinstance(e, TurnEndEvent) for e in events)
+
+
+async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
+    store = InMemorySessionStore()
+
+    @tool
+    def step(n: int) -> str:
+        return f"step-{n}-ok"
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c1", name="step", arguments={"n": 1}),),
+                usage=Usage(input_tokens=10, output_tokens=5),
+            ),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c2", name="step", arguments={"n": 2}),),
+                usage=Usage(input_tokens=60, output_tokens=5),
+            ),
+            ScriptedTurn(text="Summary after step 2."),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c3", name="step", arguments={"n": 3}),),
+                usage=Usage(input_tokens=15, output_tokens=5),
+            ),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c4", name="step", arguments={"n": 4}),),
+                usage=Usage(input_tokens=65, output_tokens=5),
+            ),
+            ScriptedTurn(text="Summary after step 4."),
+            ScriptedTurn(
+                text="all done", usage=Usage(input_tokens=20, output_tokens=5)
+            ),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[step],
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+
+    res = await runner.run_to_completion("t-mid-loop", "run all steps")
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "all done"
+
+    compact_starts = [e for e in res.events if isinstance(e, CompactStartEvent)]
+    compacted_events = [e for e in res.events if isinstance(e, CompactedEvent)]
+    assert len(compact_starts) == 2
+    assert all(e.force is False for e in compact_starts)
+    assert len(compacted_events) == 2
+
+    req_after_first = model.requests[3].messages
+    assert len(req_after_first) == 1
+    assert "Summary after step 2." in wire_text(req_after_first[0])
+
+    req_after_second = model.requests[6].messages
+    assert len(req_after_second) == 1
+    assert "Summary after step 4." in wire_text(req_after_second[0])
+
+
+async def test_compaction_requires_model_context_window() -> None:
+    store = InMemorySessionStore()
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
+            ScriptedTurn(text="r2"),
+        ]
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        compactor=ThresholdCompactor(threshold=0.8),
+    )
+    await runner.run_to_completion("t-no-cw", "u1")
+    with pytest.raises(ValueError, match="context_window"):
+        await runner.run_to_completion("t-no-cw", "u2")
+
+
+async def test_compaction_retries_transient_error() -> None:
+    store = InMemorySessionStore()
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=60, output_tokens=5)),
+            ScriptedTurn(error=TransientModelError("temporary 503")),
+            ScriptedTurn(text="Recovered compact summary."),
+            ScriptedTurn(text="r2"),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        compactor=ThresholdCompactor(threshold=0.5),
+        default_options=RunOptions(stream_retries=1, stream_retry_delay=0.0),
+    )
+    await runner.run_to_completion("t-retry-cmp", "u1")
+    res = await runner.run_to_completion("t-retry-cmp", "u2")
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "r2"
+    assert any(isinstance(e, CompactedEvent) for e in res.events)
+    assert "Recovered compact summary." in wire_text(model.requests[-1].messages[0])
+    assert text_content(model.requests[-1].messages[1]) == "u2"
+
+
+async def test_resume_triggers_proactive_compaction_before_next_model_call() -> None:
+    store = InMemorySessionStore()
+    channel = DurableInteractionChannel(store)
+
+    @tool
+    async def ask_user(q: str, ctx: ToolContext) -> str:
+        assert ctx.request_interaction is not None
+        await ctx.request_interaction(
+            InteractionRequest(kind="question", payload={"q": q})
+        )
+        return "unreachable"
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="c1", name="ask_user", arguments={"q": "confirm?"}),
+                ),
+                usage=Usage(input_tokens=55, output_tokens=5),
+            ),
+            ScriptedTurn(text="Summary on resume."),
+            ScriptedTurn(text="resumed done"),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[ask_user],
+        interaction=channel,
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+
+    await runner.run_to_completion("t-resume-cmp", "u1")
+    paused = await runner.run_to_completion("t-resume-cmp", "u2")
+    assert paused.paused is not None
+
+    resumed = await runner.resume_to_completion(
+        "t-resume-cmp",
+        paused.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused.paused.interaction_id,
+            decision="submit",
+            data={"answer": "yes"},
+        ),
+    )
+    assert resumed.assistant_message is not None
+    assert text_content(resumed.assistant_message) == "resumed done"
+    assert any(
+        isinstance(e, CompactStartEvent) and e.force is False for e in resumed.events
+    )
+    assert any(isinstance(e, CompactedEvent) for e in resumed.events)
+    assert wire_text(model.requests[-1].messages[0]).startswith("<compact>")
+
+
+async def test_compaction_persists_latest_state_before_summary_and_survives_resume() -> (
+    None
+):
+    store = InMemorySessionStore()
+    channel = DurableInteractionChannel(store)
+    state = {"memory": "v1: initial"}
+
+    class _EnvProvider:
+        key = "env"
+        tag = "env"
+
+        async def provide(self, ctx: HookContext) -> str | None:
+            return "workspace: /proj"
+
+    class _MemoryProvider:
+        key = "memory"
+        tag = "memory"
+
+        async def provide(self, ctx: HookContext) -> str | None:
+            return state["memory"]
+
+    @tool
+    async def ask_user(q: str, ctx: ToolContext) -> str:
+        assert ctx.request_interaction is not None
+        await ctx.request_interaction(
+            InteractionRequest(kind="question", payload={"q": q})
+        )
+        return "unreachable"
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=60, output_tokens=5)),
+            ScriptedTurn(text="Compacted summary."),
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(id="c1", name="ask_user", arguments={"q": "ok?"}),
+                ),
+                usage=Usage(input_tokens=15, output_tokens=5),
+            ),
+            ScriptedTurn(text="done", usage=Usage(input_tokens=20, output_tokens=5)),
+            ScriptedTurn(text="next turn done"),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[ask_user],
+        interaction=channel,
+        context_injector=ContextInjector([_EnvProvider(), _MemoryProvider()]),
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+
+    await runner.run_to_completion("t-state-persist", "start")
+    state["memory"] = "v2: updated before compact"
+    paused = await runner.run_to_completion("t-state-persist", "continue")
+    assert paused.paused is not None
+
+    post_compact_msgs = model.requests[2].messages
+    assert len(post_compact_msgs) == 2
+    carrier_wire = wire_text(post_compact_msgs[0])
+    assert "<env>\nworkspace: /proj\n</env>" in carrier_wire
+    assert "<memory>\nv2: updated before compact\n</memory>" in carrier_wire
+    assert "v1: initial" not in carrier_wire
+    assert "<compact>" in carrier_wire
+    assert carrier_wire.index("<env>") < carrier_wire.index("<memory>")
+    assert carrier_wire.index("<memory>") < carrier_wire.index("<compact>")
+    assert wire_text(post_compact_msgs[1]) == "continue"
+
+    resumed = await runner.resume_to_completion(
+        "t-state-persist",
+        paused.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused.paused.interaction_id,
+            decision="submit",
+            data={"answer": "yes"},
+        ),
+    )
+    assert resumed.assistant_message is not None
+    assert text_content(resumed.assistant_message) == "done"
+    resumed_carrier_wire = wire_text(model.requests[3].messages[0])
+    assert "<memory>\nv2: updated before compact\n</memory>" in resumed_carrier_wire
+    assert resumed_carrier_wire.index("<memory>") < resumed_carrier_wire.index(
+        "<compact>"
+    )
+
+    r_next = await runner.run_to_completion("t-state-persist", "follow up")
+    assert r_next.assistant_message is not None
+    assert wire_text(model.requests[4].messages[-1]) == "follow up"
+
+
+async def test_pre_append_compaction_counts_injected_user_message() -> None:
+    store = InMemorySessionStore()
+    state = {"memory": "short"}
+
+    class _MemoryProvider:
+        key = "memory"
+        tag = "memory"
+
+        async def provide(self, ctx: HookContext) -> str | None:
+            return state["memory"]
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=30, output_tokens=5)),
+            ScriptedTurn(text="Compacted turn 1."),
+            ScriptedTurn(text="r2"),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        context_injector=ContextInjector([_MemoryProvider()]),
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+
+    await runner.run_to_completion("t-pending-size", "u1")
+    # Prior history is 35 tokens (< 50), but updated injected memory pushes
+    # old history + injected user message over the 50-token threshold.
+    state["memory"] = "x" * 90
+    res = await runner.run_to_completion("t-pending-size", "u2")
+    assert res.assistant_message is not None
+    assert text_content(res.assistant_message) == "r2"
+    assert any(isinstance(e, CompactedEvent) for e in res.events)
+
+    sent = model.requests[2].messages
+    assert len(sent) == 2
+    assert "<memory>\n" + ("x" * 90) + "\n</memory>" in wire_text(sent[0])
+    assert "<compact>" in wire_text(sent[0])
+    assert wire_text(sent[1]) == "u2"
+
+    active = await store.load_active("t-pending-size")
+    assert active.compaction is not None
+    assert active.compaction.up_to_seq == 2
+    assert [s.seq for s in active.tail] == [3, 4]
+    assert wire_text(active.tail[0].message) == "u2"

@@ -40,7 +40,6 @@ class StoredMessage:
 class CompactionRecord:
     up_to_seq: int
     message: Message
-    anchor_seq: int = 0
     id: str = field(default_factory=new_compaction_id)
     created_at: float = field(default_factory=time.time)
 
@@ -251,11 +250,7 @@ class BaseSessionStore(ABC):
                 if compaction.up_to_seq <= max_seq:
                     await self.save_compaction(
                         target_thread_id,
-                        replace(
-                            compaction,
-                            id=new_compaction_id(),
-                            anchor_seq=min(compaction.anchor_seq, max_seq),
-                        ),
+                        replace(compaction, id=new_compaction_id()),
                     )
 
         saved = await self.get_session(target_thread_id)

@@ -174,7 +174,7 @@ class SessionStoreContract:
         await session_store.append_messages("t-cmp", msgs)
 
         compact_msg = UserMessage.synthetic("<compact>compact of 1..4</compact>")
-        rec = CompactionRecord(up_to_seq=4, anchor_seq=7, message=compact_msg)
+        rec = CompactionRecord(up_to_seq=4, message=compact_msg)
         await session_store.save_compaction("t-cmp", rec)
         # Re-saving the same compaction id upserts instead of duplicating.
         await session_store.save_compaction("t-cmp", rec)

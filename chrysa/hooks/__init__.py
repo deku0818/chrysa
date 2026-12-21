@@ -11,7 +11,6 @@ from chrysa.hooks.inject import (
     CTX_DIGEST_KEY,
     ContextInjector,
     ContextProvider,
-    strip_ctx_digest,
 )
 from chrysa.hooks.schema import (
     TOOL_FILTERED_EVENTS,
@@ -39,5 +38,4 @@ __all__ = [
     "HttpHook",
     "ShellHook",
     "parse_wire_output",
-    "strip_ctx_digest",
 ]

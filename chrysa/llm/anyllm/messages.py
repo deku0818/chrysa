@@ -11,7 +11,7 @@ from chrysa.llm.anyllm._shared import (
     WireMessages,
     WireMode,
     apply_tail_cache_control,
-    extract_usage,
+    extract_sources,
     media_source,
     parse_json_args,
     request_options,
@@ -25,6 +25,7 @@ from chrysa.llm.base import (
     ToolSpec,
 )
 from chrysa.types.events import (
+    SearchEndEvent,
     SearchStartEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
@@ -37,6 +38,7 @@ from chrysa.types.messages import (
     DocumentBlock,
     ImageBlock,
     Message,
+    ServerToolResultBlock,
     ServerToolUseBlock,
     TextBlock,
     ThinkingBlock,
@@ -83,9 +85,11 @@ def _assistant_parts(msg: AssistantMessage) -> list[dict[str, Any]]:
 
 def _tool_result(msg: ToolResultMessage) -> dict[str, Any]:
     content: str | list[dict[str, Any]]
-    if any(isinstance(b, ImageBlock) for b in msg.content):
+    if any(isinstance(b, ImageBlock | DocumentBlock) for b in msg.content):
         content = [
-            _part(b) for b in msg.content if isinstance(b, TextBlock | ImageBlock)
+            _part(b)
+            for b in msg.content
+            if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
         ]
     else:
         content = "".join(b.text for b in msg.content if isinstance(b, TextBlock))
@@ -116,9 +120,12 @@ def _messages(request: ModelRequest, messages: Sequence[Message]) -> WireMessage
                 for b in msg.wire_content
                 if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
             ]
-            wire.append({"role": "user", "content": parts})
+            if parts:
+                wire.append({"role": "user", "content": parts})
         elif isinstance(msg, AssistantMessage):
-            wire.append({"role": "assistant", "content": _assistant_parts(msg)})
+            parts = _assistant_parts(msg)
+            if parts:
+                wire.append({"role": "assistant", "content": parts})
         elif wire and _is_tool_result_turn(wire[-1]):
             wire[-1]["content"].append(_tool_result(msg))
         else:
@@ -159,6 +166,40 @@ async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
 
 
 @dataclass
+class _AnthropicUsage:
+    raw_input: int = 0
+    output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    seen: bool = False
+
+    def update(self, raw: Any) -> None:
+        if raw is None:
+            return
+        self.seen = True
+        if (v := getattr(raw, "input_tokens", None)) is not None:
+            self.raw_input = int(v)
+        if (v := getattr(raw, "output_tokens", None)) is not None:
+            self.output = int(v)
+        if (v := getattr(raw, "cache_read_input_tokens", None)) is not None:
+            self.cache_read = int(v)
+        if (v := getattr(raw, "cache_creation_input_tokens", None)) is not None:
+            self.cache_write = int(v)
+
+    def to_usage(self) -> Usage:
+        # Anthropic reports cache read/write tokens separately from input_tokens;
+        # fold them into input_tokens so Usage.window_tokens reflects the full prompt.
+        total_input = self.raw_input + self.cache_read + self.cache_write
+        return Usage(
+            input_tokens=total_input,
+            output_tokens=self.output,
+            cache_read_tokens=self.cache_read,
+            cache_write_tokens=self.cache_write,
+            total_tokens=total_input + self.output,
+        )
+
+
+@dataclass
 class _OpenBlock:
     type: str = ""
     id: str = ""
@@ -167,6 +208,8 @@ class _OpenBlock:
     signature: str = ""
     data: str = ""
     json: list[str] = field(default_factory=list)
+    initial_input: dict[str, Any] = field(default_factory=dict)
+    sources: tuple[dict[str, str], ...] = ()
 
     def close(self) -> ContentBlock | ToolCall | None:
         if self.type == "text":
@@ -183,8 +226,13 @@ class _OpenBlock:
                 arguments=parse_json_args("".join(self.json)),
             )
         if self.type == "server_tool_use":
-            return ServerToolUseBlock(
-                id=self.id, name=self.name, input=parse_json_args("".join(self.json))
+            parsed = (
+                parse_json_args("".join(self.json)) if self.json else self.initial_input
+            )
+            return ServerToolUseBlock(id=self.id, name=self.name, input=parsed)
+        if self.type == "web_search_tool_result":
+            return ServerToolResultBlock(
+                tool_use_id=self.id, name="web_search", sources=self.sources
             )
         return None
 
@@ -196,23 +244,37 @@ async def decode(
     tool_calls: list[ToolCall] = []
     open_blocks: dict[int, _OpenBlock] = {}
     finish_reason = "stop"
+    acc = _AnthropicUsage()
     usage: Usage | None = None
 
     async for ev in raw_stream:
         etype = getattr(ev, "type", "")
-        if etype == "content_block_start":
+        if etype == "message_start":
+            acc.update(getattr(getattr(ev, "message", None), "usage", None))
+        elif etype == "content_block_start":
             cb = getattr(ev, "content_block", None)
+            btype = getattr(cb, "type", "")
+            inp = getattr(cb, "input", None)
             block = _OpenBlock(
-                type=getattr(cb, "type", ""),
-                id=str(getattr(cb, "id", "") or ""),
+                type=btype,
+                id=str(
+                    getattr(cb, "tool_use_id", "")
+                    if btype == "web_search_tool_result"
+                    else getattr(cb, "id", "") or ""
+                ),
                 name=str(getattr(cb, "name", "") or ""),
                 signature=str(getattr(cb, "signature", "") or ""),
                 data=str(getattr(cb, "data", "") or ""),
+                initial_input=dict(inp) if isinstance(inp, dict) else {},
+                sources=(
+                    extract_sources(getattr(cb, "content", None))
+                    if btype == "web_search_tool_result"
+                    else ()
+                ),
             )
             open_blocks[int(getattr(ev, "index", 0))] = block
             if block.type == "server_tool_use" and block.name == "web_search":
-                inp = getattr(cb, "input", None)
-                q = inp.get("query", "") if isinstance(inp, dict) else ""
+                q = block.initial_input.get("query", "")
                 yield SearchStartEvent(call_id=block.id, query=str(q))
         elif etype == "content_block_delta":
             block = open_blocks.get(int(getattr(ev, "index", 0))) or _OpenBlock()
@@ -245,6 +307,9 @@ async def decode(
             closed = opened.close() if opened is not None else None
             if isinstance(closed, ToolCall):
                 tool_calls.append(closed)
+            elif isinstance(closed, ServerToolResultBlock):
+                blocks.append(closed)
+                yield SearchEndEvent(call_id=closed.tool_use_id, sources=closed.sources)
             elif closed is not None:
                 blocks.append(closed)
         elif etype == "message_delta":
@@ -253,8 +318,16 @@ async def decode(
                 finish_reason = _FINISH_REASONS.get(stop_reason, "stop")
             raw_usage = getattr(ev, "usage", None)
             if raw_usage is not None:
-                usage = extract_usage(raw_usage)
+                acc.update(raw_usage)
+                usage = acc.to_usage()
                 yield UsageEvent(usage=usage)
+        elif etype == "message_stop":
+            if not acc.seen:
+                acc.update(getattr(getattr(ev, "message", None), "usage", None))
+
+    if acc.seen and usage is None:
+        usage = acc.to_usage()
+        yield UsageEvent(usage=usage)
 
     yield ModelCompletedEvent(
         message=AssistantMessage(

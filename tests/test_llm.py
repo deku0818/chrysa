@@ -24,6 +24,8 @@ from chrysa.types import (
     ImageBlock,
     SearchEndEvent,
     SearchStartEvent,
+    ServerToolResultBlock,
+    ServerToolUseBlock,
     TextBlock,
     TextDeltaEvent,
     ThinkingBlock,
@@ -500,3 +502,449 @@ async def test_anyllm_sends_injected_before_user_content_across_modes() -> None:
             ],
         }
     ]
+
+
+async def test_anyllm_messages_merges_usage_and_folds_cache() -> None:
+    # Official Anthropic pattern: input/cache in message_start, only output in message_delta.
+    official_events = [
+        SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                usage=SimpleNamespace(
+                    input_tokens=200,
+                    output_tokens=0,
+                    cache_read_input_tokens=800,
+                    cache_creation_input_tokens=100,
+                )
+            ),
+        ),
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="text"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text="ok"),
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(
+                input_tokens=None,
+                output_tokens=50,
+                cache_read_input_tokens=None,
+                cache_creation_input_tokens=None,
+            ),
+        ),
+    ]
+    c1 = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_mode="messages",
+        client=_StubAnyLLM(chunks=official_events),
+    )
+    m1 = await c1.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert m1.usage == Usage(
+        input_tokens=1100,
+        output_tokens=50,
+        cache_read_tokens=800,
+        cache_write_tokens=100,
+        total_tokens=1150,
+    )
+    assert m1.usage.window_tokens == 1150
+
+    # Gateway pattern: zeros in message_start, real input + cache_read in message_delta.
+    gateway_events = [
+        SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                usage=SimpleNamespace(
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                )
+            ),
+        ),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(
+                input_tokens=294,
+                output_tokens=255,
+                cache_read_input_tokens=1152,
+                cache_creation_input_tokens=None,
+            ),
+        ),
+    ]
+    c2 = AnyLLMClient(
+        "anthropic",
+        "qwen3.7-plus",
+        api_mode="messages",
+        client=_StubAnyLLM(chunks=gateway_events),
+    )
+    m2 = await c2.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert m2.usage == Usage(
+        input_tokens=1446,
+        output_tokens=255,
+        cache_read_tokens=1152,
+        cache_write_tokens=0,
+        total_tokens=1701,
+    )
+    assert m2.usage.window_tokens == 1701
+
+
+async def test_anyllm_messages_and_responses_web_search_end_events() -> None:
+    msg_events = [
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(
+                type="server_tool_use",
+                id="srv_1",
+                name="web_search",
+                input={"query": "chrysa runtime"},
+            ),
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+        SimpleNamespace(
+            type="content_block_start",
+            index=1,
+            content_block=SimpleNamespace(
+                type="web_search_tool_result",
+                tool_use_id="srv_1",
+                content=[
+                    SimpleNamespace(title="Doc A", url="https://a.test"),
+                    SimpleNamespace(title="Doc A dup", url="https://a.test"),
+                    SimpleNamespace(title="Doc B", url="https://b.test"),
+                ],
+            ),
+        ),
+        SimpleNamespace(type="content_block_stop", index=1),
+        SimpleNamespace(
+            type="content_block_start",
+            index=2,
+            content_block=SimpleNamespace(type="text"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=2,
+            delta=SimpleNamespace(type="text_delta", text="done"),
+        ),
+        SimpleNamespace(type="content_block_stop", index=2),
+    ]
+    cm = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_mode="messages",
+        client=_StubAnyLLM(chunks=msg_events),
+    )
+    evs_m = [
+        ev
+        async for ev in cm.stream(
+            ModelRequest(messages=(UserMessage.from_content("search"),))
+        )
+    ]
+    assert any(
+        isinstance(e, SearchStartEvent)
+        and e.call_id == "srv_1"
+        and e.query == "chrysa runtime"
+        for e in evs_m
+    )
+    end_m = next(e for e in evs_m if isinstance(e, SearchEndEvent))
+    assert end_m.call_id == "srv_1"
+    assert end_m.sources == (
+        {"title": "Doc A", "url": "https://a.test"},
+        {"title": "Doc B", "url": "https://b.test"},
+    )
+    msg_m = next(e for e in evs_m if isinstance(e, ModelCompletedEvent)).message
+    assert any(
+        isinstance(b, ServerToolUseBlock) and b.id == "srv_1" for b in msg_m.content
+    )
+    assert any(
+        isinstance(b, ServerToolResultBlock)
+        and b.tool_use_id == "srv_1"
+        and b.sources == end_m.sources
+        for b in msg_m.content
+    )
+
+    # Responses mode: inline results on web_search_call done AND url_citation fallback.
+    resp_events = [
+        SimpleNamespace(
+            type="response.output_item.added",
+            item=SimpleNamespace(
+                type="web_search_call",
+                id="ws_1",
+                action=SimpleNamespace(query="python 3.11"),
+            ),
+        ),
+        SimpleNamespace(
+            type="response.output_item.done",
+            item=SimpleNamespace(
+                type="web_search_call",
+                id="ws_1",
+                action=SimpleNamespace(query="python 3.11", sources=None),
+                results=None,
+            ),
+        ),
+        SimpleNamespace(type="response.output_text.delta", delta="Python 3.11"),
+        SimpleNamespace(
+            type="response.output_item.done",
+            item=SimpleNamespace(
+                type="message",
+                content=[
+                    SimpleNamespace(
+                        type="output_text",
+                        annotations=[
+                            SimpleNamespace(
+                                type="url_citation",
+                                title="Python Docs",
+                                url="https://docs.python.org",
+                            )
+                        ],
+                    )
+                ],
+            ),
+        ),
+    ]
+    cr = AnyLLMClient(
+        "openai",
+        "gpt-5",
+        api_mode="responses",
+        client=_StubAnyLLM(chunks=resp_events),
+    )
+    evs_r = [
+        ev
+        async for ev in cr.stream(
+            ModelRequest(messages=(UserMessage.from_content("search"),))
+        )
+    ]
+    assert any(
+        isinstance(e, SearchStartEvent)
+        and e.call_id == "ws_1"
+        and e.query == "python 3.11"
+        for e in evs_r
+    )
+    end_r = next(e for e in evs_r if isinstance(e, SearchEndEvent))
+    assert end_r.call_id == "ws_1"
+    assert end_r.sources == (
+        {"title": "Python Docs", "url": "https://docs.python.org"},
+    )
+    msg_r = next(e for e in evs_r if isinstance(e, ModelCompletedEvent)).message
+    assert any(
+        isinstance(b, ServerToolResultBlock) and b.tool_use_id == "ws_1"
+        for b in msg_r.content
+    )
+
+
+def test_anyllm_origin_includes_normalized_api_base_and_override() -> None:
+    stub = _StubAnyLLM()
+    a1 = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_base="https://proxy-a.test/v1/",
+        api_mode="messages",
+        client=stub,
+    )
+    a2 = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_base="https://proxy-a.test/v1",
+        api_mode="messages",
+        client=stub,
+    )
+    b = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_base="https://proxy-b.test/v1",
+        api_mode="messages",
+        client=stub,
+    )
+    custom = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet",
+        api_base="https://proxy-b.test/v1",
+        api_mode="messages",
+        origin=("profile-1", "claude-sonnet"),
+        client=stub,
+    )
+    assert a1.origin == a2.origin
+    assert a1.origin != b.origin
+    assert custom.origin == ("profile-1", "claude-sonnet")
+
+
+async def test_anyllm_completion_reasoning_details_and_reasoning_content_replay() -> (
+    None
+):
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason=None,
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content=None,
+                        tool_calls=None,
+                        extra_content=None,
+                        reasoning_details=[
+                            {"type": "reasoning.text", "id": "r1", "text": "step "},
+                        ],
+                    ),
+                )
+            ],
+            usage=None,
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason=None,
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="ok",
+                        tool_calls=None,
+                        extra_content=None,
+                        reasoning_details=[
+                            {"type": "reasoning.text", "id": "r1", "text": "two"},
+                            {"type": "encrypted", "index": 1, "data": "enc-blob"},
+                        ],
+                    ),
+                )
+            ],
+            usage=None,
+        ),
+    ]
+    stub = _StubAnyLLM(chunks=chunks)
+    client = AnyLLMClient(
+        "openrouter",
+        "kimi-k2",
+        api_base="https://openrouter.ai/api/v1",
+        reasoning_field="reasoning_content",
+        require_reasoning_content=True,
+        client=stub,
+    )
+    evs = [
+        ev
+        async for ev in client.stream(
+            ModelRequest(messages=(UserMessage.from_content("go"),))
+        )
+    ]
+    assert [e.delta for e in evs if isinstance(e, ThinkingDeltaEvent)] == [
+        "step ",
+        "two",
+    ]
+    done = next(e for e in evs if isinstance(e, ModelCompletedEvent)).message
+    assert done.provider_extra["reasoning_details"] == [
+        {"type": "reasoning.text", "id": "r1", "text": "step two"},
+        {"type": "encrypted", "data": "enc-blob"},
+    ]
+
+    # Replay same-origin message + a foreign tool-calling assistant message lacking thinking.
+    replay_stub = _StubAnyLLM(chunks=[])
+    replayer = AnyLLMClient(
+        "openrouter",
+        "kimi-k2",
+        api_base="https://openrouter.ai/api/v1",
+        reasoning_field="reasoning_content",
+        require_reasoning_content=True,
+        client=replay_stub,
+    )
+    foreign_tool_msg = AssistantMessage(
+        tool_calls=(ToolCall(id="c1", name="echo", arguments={}),),
+        origin=("other", "", "completion", "other-model"),
+    )
+    await replayer.complete(
+        ModelRequest(
+            messages=(
+                UserMessage.from_content("go"),
+                done,
+                UserMessage.from_content("next"),
+                foreign_tool_msg,
+                ToolResultMessage.from_content("c1", "echo", "res"),
+            )
+        )
+    )
+    wire = replay_stub.calls[0]["messages"]
+    assert wire[1]["reasoning_details"] == [
+        {"type": "reasoning.text", "id": "r1", "text": "step two"},
+        {"type": "encrypted", "data": "enc-blob"},
+    ]
+    assert wire[1]["reasoning_content"] == "step two"
+    assert "extra_content" not in wire[1]
+    assert wire[3]["reasoning_content"] == " "
+
+
+def test_messages_encode_skips_empty_interrupted_thinking_assistant() -> None:
+    from chrysa.llm.anyllm import messages as anthropic_messages
+
+    interrupted = AssistantMessage(
+        content=(ThinkingBlock(text="partial thought", signature=""),),
+        finish_reason="cancelled",
+        interrupted=True,
+    )
+    req = ModelRequest(
+        messages=(
+            UserMessage.from_content("hi"),
+            interrupted,
+            UserMessage.from_content("retry"),
+        )
+    )
+    payload = anthropic_messages.encode("claude-sonnet-4-6", req, req.messages)
+    assert all(m["content"] for m in payload["messages"])
+    assert [m["role"] for m in payload["messages"]] == ["user", "user"]
+
+
+async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:
+    from chrysa.llm.anyllm import responses as responses_mode
+    from chrysa.types import ImageBlock
+
+    async def raw_events():
+        yield SimpleNamespace(
+            type="response.output_item.done",
+            item={
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "thought"}],
+                "encrypted_content": "enc_xyz",
+            },
+        )
+        yield SimpleNamespace(type="response.output_text.delta", delta="done")
+        yield SimpleNamespace(
+            type="response.completed", response=SimpleNamespace(usage=None)
+        )
+
+    decoded = [
+        ev
+        async for ev in responses_mode.decode(
+            raw_events(), ("openai", "", "responses", "gpt-5")
+        )
+    ]
+    completed = next(e for e in decoded if isinstance(e, ModelCompletedEvent)).message
+    assert completed.provider_extra["responses_reasoning"] == [
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+            "encrypted_content": "enc_xyz",
+        }
+    ]
+
+    img_result = ToolResultMessage(
+        tool_call_id="tc_img",
+        tool_name="read",
+        content=(
+            TextBlock("image ok"),
+            ImageBlock(source_type="base64", data="AQID", media_type="image/png"),
+        ),
+    )
+    req = ModelRequest(messages=(UserMessage.from_content("go"), completed, img_result))
+    payload = responses_mode.encode("gpt-5", req, req.messages)
+    items = payload["input_data"]
+    assert (
+        items[1]["type"] == "reasoning" and items[1]["encrypted_content"] == "enc_xyz"
+    )
+    assert items[-1]["type"] == "function_call_output"
+    assert isinstance(items[-1]["output"], list)
+    assert items[-1]["output"][1]["type"] == "input_image"

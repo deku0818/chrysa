@@ -117,3 +117,9 @@ def test_xml_wrap_tag_is_idempotent() -> None:
     assert wrapped == "<system-reminder>\nkeep going\n</system-reminder>"
     assert wrap_tag(REMINDER_TAG, wrapped) == wrapped
     assert wrap_tag(COMPACT_TAG, "   ") == ""
+
+
+def test_user_message_from_content_custom_id() -> None:
+    msg = UserMessage.from_content("hello", id="custom-id-1")
+    assert msg.id == "custom-id-1"
+    assert text_content(msg) == "hello"

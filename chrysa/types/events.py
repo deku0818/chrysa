@@ -4,7 +4,12 @@ from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from chrysa.types.interaction import PendingInteraction
-from chrysa.types.messages import AssistantMessage, ToolResultMessage, Usage
+from chrysa.types.messages import (
+    AssistantMessage,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 
 
 @dataclass(frozen=True)
@@ -92,8 +97,16 @@ class InteractionResolvedEvent:
 
 
 @dataclass(frozen=True)
+class InterjectionEvent:
+    thread_id: str
+    messages: tuple[UserMessage, ...]
+
+
+@dataclass(frozen=True)
 class TurnRollbackEvent:
     reason: str
+    attempt: int = 0
+    delay: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -130,6 +143,7 @@ RuntimeEvent: TypeAlias = (
     | CompactEndEvent
     | InteractionRequestedEvent
     | InteractionResolvedEvent
+    | InterjectionEvent
     | TurnRollbackEvent
     | RunPausedEvent
     | TurnEndEvent

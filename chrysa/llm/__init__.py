@@ -9,6 +9,7 @@ from chrysa.llm.base import (
     PromptTooLongError,
     RateLimitError,
     ToolSpec,
+    TransientModelError,
     strip_foreign_reasoning,
 )
 
@@ -24,5 +25,6 @@ __all__ = [
     "PromptTooLongError",
     "RateLimitError",
     "ToolSpec",
+    "TransientModelError",
     "strip_foreign_reasoning",
 ]

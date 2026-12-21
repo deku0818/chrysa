@@ -41,6 +41,10 @@ class AuthenticationError(ModelError):
     pass
 
 
+class TransientModelError(ModelError):
+    pass
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -132,6 +136,10 @@ class BaseModelClient(ABC):
     @abstractmethod
     def origin(self) -> tuple[str, ...]:
         """Stable tuple identifying the provider/model source for reasoning replay isolation."""
+
+    @property
+    def context_window(self) -> int | None:
+        return None
 
     def prepare_messages(self, messages: Sequence[Message]) -> list[Message]:
         return strip_foreign_reasoning(messages, self.origin)

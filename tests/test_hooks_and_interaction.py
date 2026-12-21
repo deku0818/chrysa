@@ -70,69 +70,64 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
     )
 
 
-async def test_context_injector_xml_nudge_and_transient_none() -> None:
-    current: dict[str, str | None] = {"env": "workspace: /a"}
+async def test_context_injector_xml_state_and_transient_none() -> None:
+    current: dict[str, str | None] = {"env": "workspace: /a", "memory": "pref: concise"}
 
     class _EnvProvider:
         key = "env"
         tag = "env"
-        every = 0
 
         async def provide(self, ctx: HookContext) -> str | None:
             return current["env"]
 
-    class _LangNudge:
-        key = "lang"
-        tag = "system-reminder"
-        every = 2
+    class _MemoryProvider:
+        key = "memory"
+        tag = "memory"
 
         async def provide(self, ctx: HookContext) -> str | None:
-            return "reply in Chinese"
+            return current["memory"]
 
-    injector = ContextInjector([_EnvProvider(), _LangNudge()])
+    injector = ContextInjector([_EnvProvider(), _MemoryProvider()])
     ctx = HookContext(event="UserPromptSubmit", thread_id="t1")
 
-    # Turn 1: both state (<env>) and nudge (<system-reminder>) go into injected,
-    # keeping user content untouched.
     m1 = await injector.inject(UserMessage.from_content("first"), [], ctx)
     assert m1.content == (TextBlock("first"),)
     assert m1.injected == (
         TextBlock("<env>\nworkspace: /a\n</env>"),
-        TextBlock("<system-reminder>\nreply in Chinese\n</system-reminder>"),
+        TextBlock("<memory>\npref: concise\n</memory>"),
     )
     assert m1.wire_content == (
         TextBlock("<env>\nworkspace: /a\n</env>"),
-        TextBlock("<system-reminder>\nreply in Chinese\n</system-reminder>"),
+        TextBlock("<memory>\npref: concise\n</memory>"),
         TextBlock("first"),
     )
     assert "env" in m1.meta[CTX_DIGEST_KEY]
-    assert "lang" not in m1.meta[CTX_DIGEST_KEY]
+    assert "memory" in m1.meta[CTX_DIGEST_KEY]
 
-    # Turn 2: unchanged state & off-cycle nudge -> injected empty, marker carried forward.
     m2 = await injector.inject(UserMessage.from_content("second"), [m1], ctx)
     assert m2.content == (TextBlock("second"),)
     assert m2.injected == ()
     assert m2.meta[CTX_DIGEST_KEY] == m1.meta[CTX_DIGEST_KEY]
 
-    # Turn 3: transient None or whitespace-only preserves previous digest; nudge fires on turn 3.
     current["env"] = "   "
+    current["memory"] = "pref: detailed"
     m3 = await injector.inject(UserMessage.from_content("third"), [m1, m2], ctx)
     assert m3.content == (TextBlock("third"),)
-    assert m3.injected == (
-        TextBlock("<system-reminder>\nreply in Chinese\n</system-reminder>"),
-    )
-    assert m3.meta[CTX_DIGEST_KEY] == m1.meta[CTX_DIGEST_KEY]
+    assert m3.injected == (TextBlock("<memory>\npref: detailed\n</memory>"),)
+    assert m3.meta[CTX_DIGEST_KEY]["env"] == m1.meta[CTX_DIGEST_KEY]["env"]
+    assert m3.meta[CTX_DIGEST_KEY]["memory"] != m1.meta[CTX_DIGEST_KEY]["memory"]
 
-    # Turn 4: env recovers with same value -> NOT re-injected!
     current["env"] = "workspace: /a"
     m4 = await injector.inject(UserMessage.from_content("fourth"), [m1, m2, m3], ctx)
     assert m4.content == (TextBlock("fourth"),)
     assert m4.injected == ()
 
-    # Empty history (post-compaction): re-injects state block cleanly.
     m5 = await injector.inject(UserMessage.from_content("fifth"), [], ctx)
     assert m5.content == (TextBlock("fifth"),)
-    assert m5.injected[0] == TextBlock("<env>\nworkspace: /a\n</env>")
+    assert m5.injected == (
+        TextBlock("<env>\nworkspace: /a\n</env>"),
+        TextBlock("<memory>\npref: detailed\n</memory>"),
+    )
 
 
 async def test_inprocess_and_durable_interaction_channels() -> None:
@@ -185,3 +180,58 @@ async def test_composite_observer_isolates_failures() -> None:
     comp = CompositeObserver([_Broken(), _Good()])
     await comp.on_event("t1", TurnStartEvent(thread_id="t1", user_message_id="m1"))
     assert recorded == ["t1"]
+
+
+async def test_shell_hook_respects_cwd(tmp_path) -> None:
+    import sys
+
+    sub = tmp_path / "proj"
+    sub.mkdir()
+    script = (
+        "import json, os; "
+        "print(json.dumps({'additionalContext': os.path.realpath(os.getcwd())}))"
+    )
+    hook = ShellHook([sys.executable, "-c", script], cwd=str(sub))
+    res = await hook.execute(HookContext(event="Stop", thread_id="t1"))
+    assert isinstance(res, HookAdditionalContext)
+    assert res.text == str(sub.resolve())
+
+
+async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
+    seen: list[str] = []
+    registry = HookRegistry()
+    registry.register(
+        "UserPromptSubmit", lambda ctx: (seen.append("a"), HookBlock("nope"))[1]
+    )
+    registry.register(
+        "UserPromptSubmit",
+        lambda ctx: (seen.append("b"), HookAdditionalContext("late"))[1],
+    )
+    results = await registry.dispatch_collect(
+        HookContext(event="UserPromptSubmit", thread_id="t1")
+    )
+    assert seen == ["a"]
+    assert results == [HookBlock("nope")]
+
+
+async def test_context_injector_preserves_existing_injected_blocks() -> None:
+    class _EnvProvider:
+        key = "env"
+        tag = "env"
+
+        async def provide(self, ctx: HookContext) -> str | None:
+            return "workspace: /proj"
+
+    injector = ContextInjector([_EnvProvider()])
+    ctx = HookContext(event="UserPromptSubmit", thread_id="t1")
+    base = UserMessage.from_content(
+        "hi", injected="<attached-file>a.txt</attached-file>"
+    )
+    first = await injector.inject(base, [], ctx)
+    assert [b.text for b in first.injected if isinstance(b, TextBlock)] == [
+        "<env>\nworkspace: /proj\n</env>",
+        "<attached-file>a.txt</attached-file>",
+    ]
+
+    second = await injector.inject(UserMessage.from_content("next"), [first], ctx)
+    assert second.injected == ()

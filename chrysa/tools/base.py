@@ -136,10 +136,10 @@ def _is_tool_context_param(param: inspect.Parameter, resolved_ann: Any) -> bool:
 def _infer_schema(
     fn: Callable[..., Any],
     args_schema: type[BaseModel] | dict[str, Any] | None,
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[dict[str, Any], str | None, type[BaseModel] | None]:
     sig = inspect.signature(fn)
     try:
-        hints = get_type_hints(fn)
+        hints = get_type_hints(fn, include_extras=True)
     except Exception:
         hints = {}
 
@@ -160,16 +160,16 @@ def _infer_schema(
         model_fields[pname] = (field_type, default)
 
     if isinstance(args_schema, dict):
-        return dict(args_schema), ctx_param_name
+        return dict(args_schema), ctx_param_name, None
     if isinstance(args_schema, type) and issubclass(args_schema, BaseModel):
-        return args_schema.model_json_schema(), ctx_param_name
+        return args_schema.model_json_schema(), ctx_param_name, args_schema
     if not model_fields:
-        return {"type": "object", "properties": {}}, ctx_param_name
+        return {"type": "object", "properties": {}}, ctx_param_name, None
 
     dyn_model = create_model(f"{fn.__name__}_Args", **model_fields)
     schema = dyn_model.model_json_schema()
     schema.pop("title", None)
-    return schema, ctx_param_name
+    return schema, ctx_param_name, dyn_model
 
 
 @overload
@@ -205,11 +205,15 @@ def tool(
         tool_name = name or func.__name__
         raw_doc = description if description is not None else (func.__doc__ or "")
         tool_desc = inspect.cleandoc(raw_doc) if raw_doc else ""
-        schema, ctx_param = _infer_schema(func, args_schema)
+        schema, ctx_param, schema_model = _infer_schema(func, args_schema)
         is_async = inspect.iscoroutinefunction(func)
 
         async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-            call_kwargs = dict(args)
+            if schema_model is not None:
+                parsed = schema_model.model_validate(args)
+                call_kwargs = {k: getattr(parsed, k) for k in schema_model.model_fields}
+            else:
+                call_kwargs = dict(args)
             if ctx_param is not None:
                 call_kwargs[ctx_param] = ctx
             out = await func(**call_kwargs) if is_async else func(**call_kwargs)

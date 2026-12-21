@@ -40,6 +40,7 @@ class InteractionResponse:
     interaction_id: str
     decision: str
     data: dict[str, Any] = field(default_factory=dict)
+    stop: bool = False
 
     @property
     def approved(self) -> bool:

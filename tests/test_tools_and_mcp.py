@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import types
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
@@ -232,3 +232,39 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
         lambda n, a, c: fake_session.call_tool(n, {**a, "q": "ok", "tenant": "t"}),
     )
     assert wrapped.name == "ping"
+
+    direct_tools = await pool.load_server(cfg)
+    assert [t.name for t in direct_tools] == ["search"]
+
+
+async def test_tool_args_schema_instantiates_nested_pydantic_models() -> None:
+    from pydantic import BaseModel
+
+    class _Item(BaseModel):
+        label: str
+        count: int = 1
+
+    class _BatchInput(BaseModel):
+        items: list[_Item]
+
+    @tool(args_schema=_BatchInput)
+    async def batch(items: list[_Item]) -> str:
+        assert all(isinstance(it, _Item) for it in items)
+        return ",".join(f"{it.label}:{it.count}" for it in items)
+
+    res = await batch.execute({"items": [{"label": "a"}, {"label": "b", "count": 3}]})
+    assert not res.is_error
+    assert res.content == (TextBlock("a:1,b:3"),)
+
+
+def test_tool_preserves_annotated_field_descriptions() -> None:
+    @tool
+    async def read_doc(
+        file_path: Annotated[str, Field(description="Path to file")],
+        pages: Annotated[str | None, Field(description="Page range like 1-3")] = None,
+    ) -> str:
+        return f"{file_path}:{pages}"
+
+    props = read_doc.parameters["properties"]
+    assert props["file_path"]["description"] == "Path to file"
+    assert props["pages"]["description"] == "Page range like 1-3"

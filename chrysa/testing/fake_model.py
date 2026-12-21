@@ -45,15 +45,23 @@ class FakeModelClient(BaseModelClient):
         turns: Sequence[ScriptedTurn | Callable[[ModelRequest], ScriptedTurn]] = (),
         *,
         origin: tuple[str, ...] = ("fake", "test-model"),
+        context_window: int | None = None,
     ) -> None:
+        if context_window is not None and context_window <= 0:
+            raise ValueError("context_window must be > 0")
         self._turns = list(turns)
         self._index = 0
         self._origin = origin
+        self._context_window = context_window
         self.requests: list[ModelRequest] = []
 
     @property
     def origin(self) -> tuple[str, ...]:
         return self._origin
+
+    @property
+    def context_window(self) -> int | None:
+        return self._context_window
 
     def add_turn(
         self, turn: ScriptedTurn | Callable[[ModelRequest], ScriptedTurn]
