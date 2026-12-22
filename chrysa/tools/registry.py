@@ -22,8 +22,8 @@ class ToolRegistry:
         self._static: dict[str, Tool] = {}
         self._providers: dict[str, ProviderSource] = {}
 
-    def register_tool(self, t: Tool) -> None:
-        self._static[t.name] = t
+    def register_tool(self, tool: Tool) -> None:
+        self._static[tool.name] = tool
 
     def register_tools(self, tools: Sequence[Tool]) -> None:
         for t in tools:

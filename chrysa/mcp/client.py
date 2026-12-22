@@ -61,7 +61,7 @@ def convert_mcp_result(raw: Any) -> ToolResult:
     )
 
 
-def mcp_tool_to_chrysa_tool(
+def convert_mcp_tool(
     mcp_tool: Any,
     invoker: Callable[[str, dict[str, Any], ToolContext], Awaitable[ToolResult]],
 ) -> Tool:

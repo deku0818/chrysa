@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 
-from chrysa.interaction.base import InteractionChannel
 from chrysa.types.interaction import (
     InteractionResponse,
     PauseSignal,
@@ -11,7 +10,7 @@ from chrysa.types.interaction import (
 )
 
 
-class InProcessInteractionChannel(InteractionChannel):
+class InProcessInteractionChannel:
     """Suspends the requesting coroutine in-process via asyncio.Future.
 
     Ideal for stateful long-lived connections (CLI, desktop apps, WebSocket

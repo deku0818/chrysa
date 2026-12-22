@@ -77,9 +77,9 @@ class RunContext:
 class RunOptions:
     system_prompt: str | None = None
     max_iterations: int = 500
-    model_retries: int = 3
-    model_retry_delay: float = 1.0
-    model_retry_max_delay: float = 30.0
+    max_retries: int = 3
+    retry_delay: float = 1.0
+    retry_max_delay: float = 30.0
     max_tool_concurrency: int | None = 8
     continue_prompt: str = DEFAULT_CONTINUE_PROMPT
     tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
@@ -101,12 +101,12 @@ class RunOptions:
     def __post_init__(self) -> None:
         if self.max_iterations <= 0:
             raise ValueError("max_iterations must be > 0")
-        if self.model_retries < 0:
-            raise ValueError("model_retries must be >= 0")
-        if self.model_retry_delay < 0:
-            raise ValueError("model_retry_delay must be >= 0")
-        if self.model_retry_max_delay < 0:
-            raise ValueError("model_retry_max_delay must be >= 0")
+        if self.max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        if self.retry_delay < 0:
+            raise ValueError("retry_delay must be >= 0")
+        if self.retry_max_delay < 0:
+            raise ValueError("retry_max_delay must be >= 0")
         if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
             raise ValueError("max_tool_concurrency must be > 0 or None")
 

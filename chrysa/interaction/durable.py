@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from chrysa.interaction.base import InteractionChannel
 from chrysa.stores.base import BaseSessionStore
 from chrysa.types.interaction import (
     InteractionResponse,
@@ -9,7 +8,7 @@ from chrysa.types.interaction import (
 )
 
 
-class DurableInteractionChannel(InteractionChannel):
+class DurableInteractionChannel:
     """Persists the pending interaction to BaseSessionStore and signals a clean pause.
 
     Ideal for stateless HTTP endpoints, multi-replica servers, and async IM

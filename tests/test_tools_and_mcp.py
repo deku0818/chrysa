@@ -145,7 +145,7 @@ async def test_truncation_with_overflow_sink_and_batch_budget() -> None:
         ("t3", "c3", ToolResult.text("tiny")),
     ]
     shrunk = await truncate_tool_batch(
-        batch, tool_max_bytes=5000, round_max_bytes=2000, min_cap=512
+        batch, tool_max_bytes=5000, round_max_bytes=2000, min_bytes=512
     )
     assert shrunk[0].meta.get("truncated") is True
     assert shrunk[1].meta.get("truncated") is True

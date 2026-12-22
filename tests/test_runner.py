@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from chrysa.compact import ThresholdCompactor
+from chrysa.compact import Compactor
 from chrysa.hooks import (
     CallableHook,
     ContextInjector,
@@ -64,7 +64,6 @@ from chrysa.types import (
     UsageEvent,
     UserMessage,
     text_content,
-    wire_text,
 )
 
 
@@ -239,7 +238,7 @@ async def test_durable_pause_and_resume_across_approval_and_ask(tmp_path: Path) 
 
 async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
     store = InMemorySessionStore()
-    compactor = ThresholdCompactor(threshold=0.8)
+    compactor = Compactor(threshold=0.8)
 
     @tool
     def ping() -> str:
@@ -281,22 +280,24 @@ async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
     retried = model.requests[4].messages
     assert len(retried) == 1
     assert text_content(retried[0]) == ""
-    assert wire_text(retried[0]).startswith("<compact>")
+    assert text_content(retried[0], include_injected=True).startswith("<compact>")
     full_page = await store.page_history("t-ptl", limit=20)
     assert len(full_page.messages) == 6
 
     offline_ev = await runner.compact("t-ptl")
     assert offline_ev is not None
     assert isinstance(offline_ev, CompactedEvent)
-    active2 = await store.load_active("t-ptl")
+    active2 = await store.load_active_context("t-ptl")
     assert active2.compaction is not None
     assert active2.tail == ()
-    assert "Offline compact summary." in wire_text(active2.compaction.message)
+    assert "Offline compact summary." in text_content(
+        active2.compaction.message, include_injected=True
+    )
 
 
 async def test_compaction_ptl_fallback_and_empty_rejection() -> None:
     store = InMemorySessionStore()
-    compactor = ThresholdCompactor(threshold=0.5, ptl_retries=3, drop_ratio=0.5)
+    compactor = Compactor(threshold=0.5, ptl_retries=3, drop_ratio=0.5)
     model = FakeModelClient(
         [
             ScriptedTurn(text="a1", usage=Usage(input_tokens=10, output_tokens=5)),
@@ -344,7 +345,7 @@ async def test_compaction_ptl_fallback_and_empty_rejection() -> None:
     runner2 = AgentRunner(
         model=model2,
         store=store2,
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
     await runner2.run_to_completion("t-empty", "u1")
     await runner2.run_to_completion("t-empty", "u2")
@@ -398,7 +399,7 @@ async def test_output_truncation_text_continuation_and_tool_call_rollback() -> N
     ]
     assert [m.finish_reason for m in assistant_msgs] == ["length", "length", "stop"]
     synth_prompts = [
-        wire_text(m)
+        text_content(m, include_injected=True)
         for m in stored_msgs
         if isinstance(m, UserMessage) and m.meta.get("synthetic")
     ]
@@ -432,10 +433,13 @@ async def test_output_truncation_text_continuation_and_tool_call_rollback() -> N
         res_tc.assistant_message
         and text_content(res_tc.assistant_message) == "split cleanly"
     )
-    retry_req_last = wire_text(model_tc.requests[1].messages[-1])
+    retry_req_last = text_content(
+        model_tc.requests[1].messages[-1], include_injected=True
+    )
     assert "<system-reminder>" in retry_req_last and "（8192 tokens）" in retry_req_last
     stored_tc_texts = [
-        wire_text(s.message) for s in await store_tc.get_messages("t-trunc-tc")
+        text_content(s.message, include_injected=True)
+        for s in await store_tc.get_messages("t-trunc-tc")
     ]
     assert not any("未完成的工具调用已被丢弃" in t for t in stored_tc_texts)
 
@@ -611,7 +615,7 @@ async def test_hooks_stop_pullback_pretool_deny_and_submit_block() -> None:
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "verified final"
     # Stop hook additional context is wrapped in <system-reminder> by default.
-    stop_injected = wire_text(model.requests[2].messages[-1])
+    stop_injected = text_content(model.requests[2].messages[-1], include_injected=True)
     assert stop_injected.startswith("<system-reminder>")
     assert "Please double check your answer." in stop_injected
 
@@ -775,7 +779,7 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
         model=model,
         store=store,
         context_injector=ContextInjector([_WsProvider()]),
-        compactor=ThresholdCompactor(threshold=0.8),
+        compactor=Compactor(threshold=0.8),
         default_options=RunOptions(tool_truncation_prompt="LIMIT_REMINDER"),
     )
     ctx = RunContext(session_id="t-re", workspace="/repo/chrysa")
@@ -787,13 +791,17 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     assert len(model.requests[3].messages) == 1
     carrier = model.requests[3].messages[0]
     assert isinstance(carrier, UserMessage)
-    carrier_wire = wire_text(carrier)
+    carrier_wire = text_content(carrier, include_injected=True)
     assert "workspace: /repo/chrysa" in carrier_wire
     assert "<compact>" in carrier_wire
     assert carrier_wire.index("<env>") < carrier_wire.index("<compact>")
 
-    assert "LIMIT_REMINDER" in wire_text(model.requests[4].messages[-1])
-    assert "LIMIT_REMINDER" not in wire_text(model.requests[5].messages[-1])
+    assert "LIMIT_REMINDER" in text_content(
+        model.requests[4].messages[-1], include_injected=True
+    )
+    assert "LIMIT_REMINDER" not in text_content(
+        model.requests[5].messages[-1], include_injected=True
+    )
 
 
 async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
@@ -1091,7 +1099,7 @@ async def test_transient_stream_error_retries_without_duplicating_user_message()
     model = _TransientOnce()
     runner = AgentRunner(
         model=model,
-        default_options=RunOptions(model_retries=2, model_retry_delay=0.0),
+        default_options=RunOptions(max_retries=2, retry_delay=0.0),
     )
     res = await runner.run_to_completion("t-transient", "hello")
     assert model.calls == 2
@@ -1281,7 +1289,7 @@ async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
         model=model,
         store=store,
         tools=[step],
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
 
     res = await runner.run_to_completion("t-mid-loop", "run all steps")
@@ -1296,11 +1304,15 @@ async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
 
     req_after_first = model.requests[3].messages
     assert len(req_after_first) == 1
-    assert "Summary after step 2." in wire_text(req_after_first[0])
+    assert "Summary after step 2." in text_content(
+        req_after_first[0], include_injected=True
+    )
 
     req_after_second = model.requests[6].messages
     assert len(req_after_second) == 1
-    assert "Summary after step 4." in wire_text(req_after_second[0])
+    assert "Summary after step 4." in text_content(
+        req_after_second[0], include_injected=True
+    )
 
 
 async def test_compaction_retries_transient_error() -> None:
@@ -1317,15 +1329,17 @@ async def test_compaction_retries_transient_error() -> None:
     runner = AgentRunner(
         model=model,
         store=store,
-        compactor=ThresholdCompactor(threshold=0.5),
-        default_options=RunOptions(model_retries=1, model_retry_delay=0.0),
+        compactor=Compactor(threshold=0.5),
+        default_options=RunOptions(max_retries=1, retry_delay=0.0),
     )
     await runner.run_to_completion("t-retry-cmp", "u1")
     res = await runner.run_to_completion("t-retry-cmp", "u2")
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "r2"
     assert any(isinstance(e, CompactedEvent) for e in res.events)
-    assert "Recovered compact summary." in wire_text(model.requests[-1].messages[0])
+    assert "Recovered compact summary." in text_content(
+        model.requests[-1].messages[0], include_injected=True
+    )
     assert text_content(model.requests[-1].messages[1]) == "u2"
 
 
@@ -1360,7 +1374,7 @@ async def test_resume_triggers_proactive_compaction_before_next_model_call() -> 
         store=store,
         tools=[ask_user],
         interaction=channel,
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
 
     await runner.run_to_completion("t-resume-cmp", "u1")
@@ -1382,7 +1396,9 @@ async def test_resume_triggers_proactive_compaction_before_next_model_call() -> 
         isinstance(e, CompactStartEvent) and e.force is False for e in resumed.events
     )
     assert any(isinstance(e, CompactedEvent) for e in resumed.events)
-    assert wire_text(model.requests[-1].messages[0]).startswith("<compact>")
+    assert text_content(
+        model.requests[-1].messages[0], include_injected=True
+    ).startswith("<compact>")
 
 
 async def test_compaction_persists_latest_state_before_summary_and_survives_resume() -> (
@@ -1435,7 +1451,7 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
         tools=[ask_user],
         interaction=channel,
         context_injector=ContextInjector([_EnvProvider(), _MemoryProvider()]),
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
 
     await runner.run_to_completion("t-state-persist", "start")
@@ -1445,14 +1461,14 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
 
     post_compact_msgs = model.requests[2].messages
     assert len(post_compact_msgs) == 2
-    carrier_wire = wire_text(post_compact_msgs[0])
+    carrier_wire = text_content(post_compact_msgs[0], include_injected=True)
     assert "<env>\nworkspace: /proj\n</env>" in carrier_wire
     assert "<memory>\nv2: updated before compact\n</memory>" in carrier_wire
     assert "v1: initial" not in carrier_wire
     assert "<compact>" in carrier_wire
     assert carrier_wire.index("<env>") < carrier_wire.index("<memory>")
     assert carrier_wire.index("<memory>") < carrier_wire.index("<compact>")
-    assert wire_text(post_compact_msgs[1]) == "continue"
+    assert text_content(post_compact_msgs[1], include_injected=True) == "continue"
 
     resumed = await runner.resume_to_completion(
         "t-state-persist",
@@ -1465,7 +1481,9 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
     )
     assert resumed.assistant_message is not None
     assert text_content(resumed.assistant_message) == "done"
-    resumed_carrier_wire = wire_text(model.requests[3].messages[0])
+    resumed_carrier_wire = text_content(
+        model.requests[3].messages[0], include_injected=True
+    )
     assert "<memory>\nv2: updated before compact\n</memory>" in resumed_carrier_wire
     assert resumed_carrier_wire.index("<memory>") < resumed_carrier_wire.index(
         "<compact>"
@@ -1473,7 +1491,10 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
 
     r_next = await runner.run_to_completion("t-state-persist", "follow up")
     assert r_next.assistant_message is not None
-    assert wire_text(model.requests[4].messages[-1]) == "follow up"
+    assert (
+        text_content(model.requests[4].messages[-1], include_injected=True)
+        == "follow up"
+    )
 
 
 async def test_pre_append_compaction_counts_injected_user_message() -> None:
@@ -1499,7 +1520,7 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
         model=model,
         store=store,
         context_injector=ContextInjector([_MemoryProvider()]),
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
 
     await runner.run_to_completion("t-pending-size", "u1")
@@ -1513,30 +1534,32 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
 
     sent = model.requests[2].messages
     assert len(sent) == 2
-    assert "<memory>\n" + ("x" * 90) + "\n</memory>" in wire_text(sent[0])
-    assert "<compact>" in wire_text(sent[0])
-    assert wire_text(sent[1]) == "u2"
+    assert "<memory>\n" + ("x" * 90) + "\n</memory>" in text_content(
+        sent[0], include_injected=True
+    )
+    assert "<compact>" in text_content(sent[0], include_injected=True)
+    assert text_content(sent[1], include_injected=True) == "u2"
 
-    active = await store.load_active("t-pending-size")
+    active = await store.load_active_context("t-pending-size")
     assert active.compaction is not None
     assert active.compaction.up_to_seq == 2
     assert [s.seq for s in active.tail] == [3, 4]
-    assert wire_text(active.tail[0].message) == "u2"
+    assert text_content(active.tail[0].message, include_injected=True) == "u2"
 
 
 def test_run_options_defaults_and_validation() -> None:
     opts = RunOptions()
     assert opts.max_iterations == 500
-    assert opts.model_retries == 3
-    assert opts.model_retry_delay == 1.0
-    assert opts.model_retry_max_delay == 30.0
+    assert opts.max_retries == 3
+    assert opts.retry_delay == 1.0
+    assert opts.retry_max_delay == 30.0
     assert opts.max_tool_concurrency == 8
 
     for bad_kwargs in (
         {"max_iterations": 0},
-        {"model_retries": -1},
-        {"model_retry_delay": -0.1},
-        {"model_retry_max_delay": -1.0},
+        {"max_retries": -1},
+        {"retry_delay": -0.1},
+        {"retry_max_delay": -1.0},
         {"max_tool_concurrency": 0},
         {"max_tool_concurrency": -2},
     ):
@@ -1564,7 +1587,7 @@ async def test_store_session_lock_across_runners_pause_resume_and_compact() -> N
     r2 = AgentRunner(
         model=FakeModelClient([ScriptedTurn(text="other")]),
         store=store,
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
 
     task = asyncio.create_task(r1.run_to_completion("same-sid", "first"))
@@ -1644,7 +1667,7 @@ async def test_rate_limit_backoff_and_retry_after_cap_abort() -> None:
     res = await AgentRunner(
         model=model_ok,
         default_options=RunOptions(
-            model_retries=3, model_retry_delay=0.02, model_retry_max_delay=0.05
+            max_retries=3, retry_delay=0.02, retry_max_delay=0.05
         ),
     ).run_to_completion("t-rl-ok", "hi")
     assert res.assistant_message and text_content(res.assistant_message) == "recovered"
@@ -1665,7 +1688,7 @@ async def test_rate_limit_backoff_and_retry_after_cap_abort() -> None:
     )
     runner_cap = AgentRunner(
         model=model_too_long,
-        default_options=RunOptions(model_retries=3, model_retry_max_delay=5.0),
+        default_options=RunOptions(max_retries=3, retry_max_delay=5.0),
     )
     with pytest.raises(RateLimitError):
         await runner_cap.run_to_completion("t-rl-abort", "hi")
@@ -1786,7 +1809,7 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
         model=model,
         store=store,
         tools=[noop],
-        compactor=ThresholdCompactor(threshold=0.5),
+        compactor=Compactor(threshold=0.5),
     )
     r1 = await runner.run_to_completion("t-usage", "u1")
     assert r1.usage == Usage(input_tokens=60, output_tokens=10, total_tokens=70)

@@ -107,7 +107,7 @@ def _drop_head_rounds(
     return remaining
 
 
-class ThresholdCompactor(BaseCompactor):
+class Compactor(BaseCompactor):
     """Compacts all active conversation history into a single summary carrier
     by reusing the main loop's exact model and request prefix.
 
@@ -136,9 +136,7 @@ class ThresholdCompactor(BaseCompactor):
 
     def _token_limit(self, model: BaseModelClient) -> int:
         if model.context_window is None or model.context_window <= 0:
-            raise ValueError(
-                "model.context_window must be set to use ThresholdCompactor"
-            )
+            raise ValueError("model.context_window must be set to use Compactor")
         return max(1, int(model.context_window * self.threshold))
 
     def should_compact(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
 
@@ -42,10 +41,10 @@ class AllowAllAuthorizer:
         return Allow()
 
 
-class InteractionChannel(ABC):
-    """Standard abstract base class for suspending execution on external input."""
+@runtime_checkable
+class InteractionChannel(Protocol):
+    """Protocol for suspending execution on external input."""
 
-    @abstractmethod
     async def request(
         self, session_id: str, pending: PendingInteraction
     ) -> InteractionResponse | PauseSignal: ...

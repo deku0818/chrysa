@@ -71,7 +71,7 @@ from chrysa.types.interaction import (
     PendingInteraction,
 )
 from chrysa.types.messages import (
-    SYNTHETIC,
+    SYNTHETIC_META_KEY,
     AssistantMessage,
     ContentBlock,
     Message,
@@ -208,10 +208,8 @@ def _compute_retry_delay(
     err: TransientModelError, opts: RunOptions, attempt: int
 ) -> float | None:
     if err.retry_after is not None:
-        return (
-            err.retry_after if err.retry_after <= opts.model_retry_max_delay else None
-        )
-    cap = min(opts.model_retry_delay * (2 ** (attempt - 1)), opts.model_retry_max_delay)
+        return err.retry_after if err.retry_after <= opts.retry_max_delay else None
+    cap = min(opts.retry_delay * (2 ** (attempt - 1)), opts.retry_max_delay)
     return random.uniform(cap * 0.5, cap) if cap > 0 else 0.0
 
 
@@ -586,7 +584,7 @@ class AgentRunner:
         )
 
     async def _active(self, session_id: str) -> list[Message]:
-        return active_messages(await self.store.load_active(session_id))
+        return active_messages(await self.store.load_active_context(session_id))
 
     def _hook_ctx(
         self,
@@ -634,7 +632,7 @@ class AgentRunner:
                     tc.name,
                     "Previous run ended before this tool call completed.",
                     is_error=True,
-                    meta={SYNTHETIC: True},
+                    meta={SYNTHETIC_META_KEY: True},
                 )
                 for tc in dangling
             ],
@@ -653,7 +651,7 @@ class AgentRunner:
     ) -> AsyncIterator[RuntimeEvent]:
         if self.compactor is None:
             return
-        active = await self.store.load_active(session_id)
+        active = await self.store.load_active_context(session_id)
         if not active.tail or not self.compactor.should_compact(
             active, model=self.model, pending=pending, force=force
         ):
@@ -663,7 +661,7 @@ class AgentRunner:
         )
         base_request = self._build_request((), await self._tools(opts), opts)
         record = None
-        for attempt in range(opts.model_retries + 1):
+        for attempt in range(opts.max_retries + 1):
             try:
                 record = await self.compactor.compact(
                     active, model=self.model, base_request=base_request, force=force
@@ -673,7 +671,7 @@ class AgentRunner:
                 await self.observer.on_error(session_id, exc)
                 if (
                     isinstance(exc, TransientModelError)
-                    and attempt < opts.model_retries
+                    and attempt < opts.max_retries
                     and (delay := _compute_retry_delay(exc, opts, attempt + 1))
                     is not None
                 ):
@@ -720,7 +718,7 @@ class AgentRunner:
         initial_usage: Usage | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         tool_truncation_reminder: str | None = None
-        model_retries = 0
+        retries = 0
         malformed_retried = False
         ptl_retried = False
         compact_due = not skip_initial_compact
@@ -785,11 +783,11 @@ class AgentRunner:
             except TransientModelError as err:
                 await self.observer.on_error(session_id, err)
                 if (
-                    model_retries < opts.model_retries
-                    and (delay := _compute_retry_delay(err, opts, model_retries + 1))
+                    retries < opts.max_retries
+                    and (delay := _compute_retry_delay(err, opts, retries + 1))
                     is not None
                 ):
-                    model_retries += 1
+                    retries += 1
                     reason: RollbackReason = (
                         "rate_limit"
                         if isinstance(err, RateLimitError)
@@ -797,9 +795,7 @@ class AgentRunner:
                     )
                     yield await self._emit(
                         session_id,
-                        TurnRollbackEvent(
-                            reason=reason, attempt=model_retries, delay=delay
-                        ),
+                        TurnRollbackEvent(reason=reason, attempt=retries, delay=delay),
                     )
                     if delay > 0:
                         await asyncio.sleep(delay)
@@ -824,7 +820,7 @@ class AgentRunner:
             if completed is None:
                 raise ModelError("Model stream ended without a ModelCompletedEvent")
             ptl_retried = False
-            model_retries = 0
+            retries = 0
             total_usage = _add_usage(total_usage, completed.usage)
             await self.observer.on_model_end(session_id, completed)
 

@@ -30,7 +30,7 @@ from chrysa.types.interaction import (
     PendingInteraction,
 )
 from chrysa.types.messages import (
-    SYNTHETIC,
+    SYNTHETIC_META_KEY,
     AssistantMessage,
     ContentBlock,
     DocumentBlock,
@@ -48,7 +48,6 @@ from chrysa.types.messages import (
     new_message_id,
     text_content,
     thinking_content,
-    wire_text,
 )
 from chrysa.types.serde import from_data, to_data
 from chrysa.types.sizing import (
@@ -70,7 +69,7 @@ __all__ = [
     "DOCUMENT_SIZE_BYTES",
     "IMAGE_SIZE_BYTES",
     "REMINDER_TAG",
-    "SYNTHETIC",
+    "SYNTHETIC_META_KEY",
     "AssistantMessage",
     "CompactEndEvent",
     "CompactStartEvent",
@@ -123,6 +122,5 @@ __all__ = [
     "thinking_content",
     "to_data",
     "truncate_text_to_max_bytes",
-    "wire_text",
     "wrap_tag",
 ]

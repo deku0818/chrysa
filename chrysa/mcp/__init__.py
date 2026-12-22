@@ -1,4 +1,4 @@
-from chrysa.mcp.client import MCPSession, convert_mcp_result, mcp_tool_to_chrysa_tool
+from chrysa.mcp.client import MCPSession, convert_mcp_result, convert_mcp_tool
 from chrysa.mcp.config import HttpServer, MCPServerConfig, StdioServer
 from chrysa.mcp.pool import MCPPool
 
@@ -9,5 +9,5 @@ __all__ = [
     "MCPSession",
     "StdioServer",
     "convert_mcp_result",
-    "mcp_tool_to_chrysa_tool",
+    "convert_mcp_tool",
 ]

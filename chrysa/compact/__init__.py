@@ -1,9 +1,9 @@
 from chrysa.compact.base import BaseCompactor, active_messages
-from chrysa.compact.threshold import DEFAULT_COMPACT_PROMPT, ThresholdCompactor
+from chrysa.compact.compactor import DEFAULT_COMPACT_PROMPT, Compactor
 
 __all__ = [
     "DEFAULT_COMPACT_PROMPT",
     "BaseCompactor",
-    "ThresholdCompactor",
+    "Compactor",
     "active_messages",
 ]

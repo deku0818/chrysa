@@ -5,7 +5,7 @@ from importlib.metadata import version
 from chrysa.compact import (
     DEFAULT_COMPACT_PROMPT,
     BaseCompactor,
-    ThresholdCompactor,
+    Compactor,
 )
 from chrysa.hooks import (
     CallableHook,
@@ -123,7 +123,6 @@ from chrysa.types import (
     UserMessage,
     text_content,
     thinking_content,
-    wire_text,
     wrap_tag,
 )
 
@@ -154,6 +153,7 @@ __all__ = [
     "CompactStartEvent",
     "CompactedEvent",
     "CompactionRecord",
+    "Compactor",
     "CompositeObserver",
     "ContentBlock",
     "ContextInjector",
@@ -222,7 +222,6 @@ __all__ = [
     "StoredMessage",
     "TextBlock",
     "ThinkingBlock",
-    "ThresholdCompactor",
     "Tool",
     "ToolAuthorizer",
     "ToolCall",
@@ -239,6 +238,5 @@ __all__ = [
     "text_content",
     "thinking_content",
     "tool",
-    "wire_text",
     "wrap_tag",
 ]

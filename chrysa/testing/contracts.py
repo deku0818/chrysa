@@ -180,7 +180,7 @@ class SessionStoreContract:
         await session_store.save_compaction("t-cmp", rec)
         assert len(await session_store.list_compactions("t-cmp")) == 1
 
-        active = await session_store.load_active("t-cmp")
+        active = await session_store.load_active_context("t-cmp")
         assert active.compaction is not None
         assert active.compaction.message == compact_msg
         assert [s.seq for s in active.tail] == [5, 6, 7]

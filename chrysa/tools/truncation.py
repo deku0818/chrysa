@@ -7,7 +7,7 @@ from chrysa.tools.base import ToolResult
 from chrysa.types.messages import DocumentBlock, ImageBlock, TextBlock
 from chrysa.types.sizing import text_size, truncate_text_to_max_bytes
 
-MIN_MSG_CAP = 4096
+MIN_TOOL_RESULT_BYTES = 4096
 
 
 @runtime_checkable
@@ -96,13 +96,13 @@ async def truncate_tool_batch(
     *,
     tool_max_bytes: int,
     round_max_bytes: int | None = None,
-    min_cap: int = MIN_MSG_CAP,
+    min_bytes: int = MIN_TOOL_RESULT_BYTES,
     sink: OverflowSink | None = None,
 ) -> list[ToolResult]:
     """Truncate a batch of ``(tool_name, tool_call_id, ToolResult)`` entries.
 
     Enforces ``tool_max_bytes`` per result and tightens to a fair share
-    ``max(round_max_bytes // N, min_cap)`` when total text bytes across the
+    ``max(round_max_bytes // N, min_bytes)`` when total text bytes across the
     batch exceed ``round_max_bytes``. Multimodal results are left untouched.
     """
     if tool_max_bytes <= 0:
@@ -122,7 +122,9 @@ async def truncate_tool_batch(
         and text_count > 0
         and sum(text_sizes) > round_max_bytes
     ):
-        effective_cap = min(effective_cap, max(round_max_bytes // text_count, min_cap))
+        effective_cap = min(
+            effective_cap, max(round_max_bytes // text_count, min_bytes)
+        )
 
     out: list[ToolResult] = []
     for (name, call_id, res), sz in zip(items, text_sizes, strict=True):

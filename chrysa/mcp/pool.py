@@ -9,7 +9,7 @@ import anyio
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
 
-from chrysa.mcp.client import MCPSession, mcp_tool_to_chrysa_tool
+from chrysa.mcp.client import MCPSession, convert_mcp_tool
 from chrysa.mcp.config import MCPServerConfig
 from chrysa.tools.base import Tool, ToolContext, ToolResult
 
@@ -113,7 +113,7 @@ class MCPPool:
         ) -> ToolResult:
             return await self._invoke(config, name, args, ctx)
 
-        return [mcp_tool_to_chrysa_tool(raw, invoke) for raw in raw_tools]
+        return [convert_mcp_tool(raw, invoke) for raw in raw_tools]
 
     async def get_tools(self, names: Sequence[str] | None = None) -> list[Tool]:
         results = await asyncio.gather(

@@ -187,7 +187,7 @@ class BaseSessionStore(ABC):
 
     # ── High-level operations shared across all backends ──
 
-    async def load_active(self, session_id: str) -> ActiveContext:
+    async def load_active_context(self, session_id: str) -> ActiveContext:
         compaction = await self.get_latest_compaction(session_id)
         after_seq = compaction.up_to_seq if compaction is not None else 0
         tail = await self.get_messages(session_id, after_seq=after_seq)

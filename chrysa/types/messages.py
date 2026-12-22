@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
-SYNTHETIC = "synthetic"
+SYNTHETIC_META_KEY = "synthetic"
 
 
 def new_message_id() -> str:
@@ -151,7 +151,7 @@ class UserMessage:
     def synthetic(cls, text: str, meta: dict[str, Any] | None = None) -> UserMessage:
         return cls(
             injected=_normalize_blocks(text),
-            meta={**(meta or {}), SYNTHETIC: True},
+            meta={**(meta or {}), SYNTHETIC_META_KEY: True},
         )
 
 
@@ -218,16 +218,14 @@ Message: TypeAlias = UserMessage | AssistantMessage | ToolResultMessage
 
 
 def is_real_user_turn(message: Message) -> bool:
-    return isinstance(message, UserMessage) and not message.meta.get(SYNTHETIC)
+    return isinstance(message, UserMessage) and not message.meta.get(SYNTHETIC_META_KEY)
 
 
-def text_content(message: Message) -> str:
-    return "".join(b.text for b in message.content if isinstance(b, TextBlock))
-
-
-def wire_text(message: Message) -> str:
+def text_content(message: Message, *, include_injected: bool = False) -> str:
     blocks = (
-        message.wire_content if isinstance(message, UserMessage) else message.content
+        message.wire_content
+        if include_injected and isinstance(message, UserMessage)
+        else message.content
     )
     return "".join(b.text for b in blocks if isinstance(b, TextBlock))
 
