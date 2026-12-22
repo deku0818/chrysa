@@ -316,6 +316,15 @@ async def decode(
                 usage = extract_usage(raw_usage)
                 yield UsageEvent(usage=usage)
 
+    for call in pending.values():
+        if call.name:
+            tool_calls.append(
+                ToolCall(
+                    id=call.id or f"call_{len(tool_calls)}",
+                    name=call.name,
+                    arguments=call.arguments,
+                )
+            )
     for cid in pending_search_ids:
         block, end = _search_result(cid, ())
         server_blocks.append(block)

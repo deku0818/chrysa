@@ -24,10 +24,21 @@ from chrysa.interaction import (
     InteractionResponse,
     PauseSignal,
 )
-from chrysa.llm import PromptTooLongError, TransientModelError
+from chrysa.llm import (
+    BaseModelClient,
+    ModelCompletedEvent,
+    PromptTooLongError,
+    RateLimitError,
+    TransientModelError,
+)
 from chrysa.observability import NullObserver
 from chrysa.runner import AgentRunner, DrainToken, Inbox, RunContext, RunOptions
-from chrysa.stores import InMemorySessionStore, SqliteSessionStore
+from chrysa.stores import (
+    InMemorySessionStore,
+    InProcessSessionLock,
+    SessionBusyError,
+    SqliteSessionStore,
+)
 from chrysa.testing import FakeModelClient, ScriptedTurn
 from chrysa.tools import ToolContext, tool
 from chrysa.types import (
@@ -35,18 +46,22 @@ from chrysa.types import (
     CompactedEvent,
     CompactEndEvent,
     CompactStartEvent,
+    ErrorEvent,
     ImageBlock,
     InteractionRequestedEvent,
     InterjectionEvent,
+    OutputTruncatedEvent,
     PendingInteraction,
     RunPausedEvent,
     TextBlock,
     TextDeltaEvent,
     ToolCall,
+    ToolCallStartEvent,
     ToolResultMessage,
     TurnEndEvent,
     TurnRollbackEvent,
     Usage,
+    UsageEvent,
     UserMessage,
     text_content,
     wire_text,
@@ -341,51 +356,105 @@ async def test_compaction_ptl_fallback_and_empty_rejection() -> None:
     )
 
 
-async def test_output_truncation_auto_continue_and_exhaustion() -> None:
-    store = InMemorySessionStore()
-    model = FakeModelClient(
+async def test_output_truncation_text_continuation_and_tool_call_rollback() -> None:
+    store_txt = InMemorySessionStore()
+    model_txt = FakeModelClient(
         [
-            # Truncated even when tool_calls are present
+            ScriptedTurn(
+                text="Part 1.",
+                finish_reason="length",
+                usage=Usage(input_tokens=20, output_tokens=4096, total_tokens=4116),
+            ),
+            ScriptedTurn(
+                text="Part 2.",
+                finish_reason="length",
+                usage=Usage(input_tokens=4130, output_tokens=4096, total_tokens=8226),
+            ),
+            ScriptedTurn(
+                text="Part 3.",
+                finish_reason="stop",
+                usage=Usage(input_tokens=8240, output_tokens=100, total_tokens=8340),
+            ),
+        ]
+    )
+    res_txt = await AgentRunner(model=model_txt, store=store_txt).run_to_completion(
+        "t-cont-txt", "write long report"
+    )
+    trunc_evs = [e for e in res_txt.events if isinstance(e, OutputTruncatedEvent)]
+    assert [text_content(e.message) for e in trunc_evs] == ["Part 1.", "Part 2."]
+    assert [e.max_tokens for e in trunc_evs] == [4096, 4096]
+    assert not any(isinstance(e, TurnRollbackEvent) for e in res_txt.events)
+    assert (
+        res_txt.assistant_message
+        and text_content(res_txt.assistant_message) == "Part 3."
+    )
+
+    stored_msgs = [s.message for s in await store_txt.get_messages("t-cont-txt")]
+    assistant_msgs = [m for m in stored_msgs if isinstance(m, AssistantMessage)]
+    assert [text_content(m) for m in assistant_msgs] == [
+        "Part 1.",
+        "Part 2.",
+        "Part 3.",
+    ]
+    assert [m.finish_reason for m in assistant_msgs] == ["length", "length", "stop"]
+    synth_prompts = [
+        wire_text(m)
+        for m in stored_msgs
+        if isinstance(m, UserMessage) and m.meta.get("synthetic")
+    ]
+    assert len(synth_prompts) == 2 and all(
+        "（4096 tokens）" in p for p in synth_prompts
+    )
+
+    store_tc = InMemorySessionStore()
+    model_tc = FakeModelClient(
+        [
             ScriptedTurn(
                 text="half...",
                 tool_calls=(ToolCall(id="c_cut", name="noop"),),
                 finish_reason="length",
             ),
-            ScriptedTurn(text="complete answer", finish_reason="stop"),
+            ScriptedTurn(text="split cleanly", finish_reason="stop"),
         ]
     )
-    runner = AgentRunner(
-        model=model,
-        store=store,
-        default_options=RunOptions(output_retries=2, retry_prompt="Be shorter."),
-    )
-    res = await runner.run_to_completion("t-trunc", "write essay")
+    res_tc = await AgentRunner(
+        model=model_tc,
+        store=store_tc,
+        default_options=RunOptions(max_tokens=8192),
+    ).run_to_completion("t-trunc-tc", "write big file")
     assert any(
-        isinstance(e, TurnRollbackEvent) and e.reason == "output_truncated"
-        for e in res.events
+        isinstance(e, TurnRollbackEvent)
+        and e.reason == "tool_call_truncated"
+        and e.attempt == 1
+        for e in res_tc.events
     )
-    assert res.assistant_message is not None
-    assert text_content(res.assistant_message) == "complete answer"
-    # Retry prompt was sent in <system-reminder> on the 2nd request, never stored in session.
-    retry_req_last = wire_text(model.requests[1].messages[-1])
-    assert "<system-reminder>" in retry_req_last
-    assert "Be shorter." in retry_req_last
-    stored_texts = [wire_text(s.message) for s in await store.get_messages("t-trunc")]
-    assert not any("Be shorter." in t for t in stored_texts)
+    assert (
+        res_tc.assistant_message
+        and text_content(res_tc.assistant_message) == "split cleanly"
+    )
+    retry_req_last = wire_text(model_tc.requests[1].messages[-1])
+    assert "<system-reminder>" in retry_req_last and "（8192 tokens）" in retry_req_last
+    stored_tc_texts = [
+        wire_text(s.message) for s in await store_tc.get_messages("t-trunc-tc")
+    ]
+    assert not any("未完成的工具调用已被丢弃" in t for t in stored_tc_texts)
 
-    # Exhausting retries yields rollback + TurnComplete(assistant_message=None).
-    model2 = FakeModelClient(
+    model_tc2 = FakeModelClient(
         [
-            ScriptedTurn(text="cut1", finish_reason="length"),
-            ScriptedTurn(text="cut2", finish_reason="length"),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c1", name="noop"),), finish_reason="length"
+            ),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c2", name="noop"),), finish_reason="length"
+            ),
+            ScriptedTurn(text="unreachable"),
         ]
     )
-    runner2 = AgentRunner(model=model2, default_options=RunOptions(output_retries=1))
-    res2 = await runner2.run_to_completion("t-trunc2", "essay")
-    assert res2.assistant_message is None
+    res_tc2 = await AgentRunner(model=model_tc2).run_to_completion("t-trunc-tc2", "big")
+    assert len(model_tc2.requests) == 2 and res_tc2.assistant_message is None
     assert any(
-        isinstance(e, TurnRollbackEvent) and e.reason == "output_retry_exhausted"
-        for e in res2.events
+        isinstance(e, ErrorEvent) and e.code == "tool_call_truncated"
+        for e in res_tc2.events
     )
 
 
@@ -690,7 +759,11 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
             ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
             ScriptedTurn(error=PromptTooLongError("too long")),
             ScriptedTurn(text="Compacted r1."),
-            ScriptedTurn(text="half", finish_reason="length"),
+            ScriptedTurn(
+                text="half",
+                tool_calls=(ToolCall(id="c_cut", name="write"),),
+                finish_reason="length",
+            ),
             ScriptedTurn(
                 tool_calls=(ToolCall(id="", name="bad"),), finish_reason="tool_calls"
             ),
@@ -703,7 +776,7 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
         store=store,
         context_injector=ContextInjector([_WsProvider()]),
         compactor=ThresholdCompactor(threshold=0.8),
-        default_options=RunOptions(output_retries=2, retry_prompt="LIMIT_REMINDER"),
+        default_options=RunOptions(tool_truncation_prompt="LIMIT_REMINDER"),
     )
     ctx = RunContext(session_id="t-re", workspace="/repo/chrysa")
     await runner.run_to_completion("t-re", "u1", context=ctx)
@@ -1018,7 +1091,7 @@ async def test_transient_stream_error_retries_without_duplicating_user_message()
     model = _TransientOnce()
     runner = AgentRunner(
         model=model,
-        default_options=RunOptions(stream_retries=2, stream_retry_delay=0.0),
+        default_options=RunOptions(model_retries=2, model_retry_delay=0.0),
     )
     res = await runner.run_to_completion("t-transient", "hello")
     assert model.calls == 2
@@ -1245,7 +1318,7 @@ async def test_compaction_retries_transient_error() -> None:
         model=model,
         store=store,
         compactor=ThresholdCompactor(threshold=0.5),
-        default_options=RunOptions(stream_retries=1, stream_retry_delay=0.0),
+        default_options=RunOptions(model_retries=1, model_retry_delay=0.0),
     )
     await runner.run_to_completion("t-retry-cmp", "u1")
     res = await runner.run_to_completion("t-retry-cmp", "u2")
@@ -1449,3 +1522,332 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
     assert active.compaction.up_to_seq == 2
     assert [s.seq for s in active.tail] == [3, 4]
     assert wire_text(active.tail[0].message) == "u2"
+
+
+def test_run_options_defaults_and_validation() -> None:
+    opts = RunOptions()
+    assert opts.max_iterations == 500
+    assert opts.model_retries == 3
+    assert opts.model_retry_delay == 1.0
+    assert opts.model_retry_max_delay == 30.0
+    assert opts.max_tool_concurrency == 8
+
+    for bad_kwargs in (
+        {"max_iterations": 0},
+        {"model_retries": -1},
+        {"model_retry_delay": -0.1},
+        {"model_retry_max_delay": -1.0},
+        {"max_tool_concurrency": 0},
+        {"max_tool_concurrency": -2},
+    ):
+        with pytest.raises(ValueError):
+            RunOptions(**bad_kwargs)  # type: ignore[arg-type]
+
+
+async def test_store_session_lock_across_runners_pause_resume_and_compact() -> None:
+    store = InMemorySessionStore()
+    channel = DurableInteractionChannel(store)
+    in_model = asyncio.Event()
+    proceed = asyncio.Event()
+
+    class _GateModel(BaseModelClient):
+        @property
+        def origin(self) -> tuple[str, ...]:
+            return ("fake", "gate")
+
+        async def stream(self, request):
+            in_model.set()
+            await proceed.wait()
+            yield ModelCompletedEvent(message=AssistantMessage.from_content("ok"))
+
+    r1 = AgentRunner(model=_GateModel(), store=store)
+    r2 = AgentRunner(
+        model=FakeModelClient([ScriptedTurn(text="other")]),
+        store=store,
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+
+    task = asyncio.create_task(r1.run_to_completion("same-sid", "first"))
+    await in_model.wait()
+    with pytest.raises(SessionBusyError):
+        await r2.run_to_completion("same-sid", "conflict")
+    with pytest.raises(SessionBusyError):
+        await r2.compact("same-sid")
+    assert (await r2.run_to_completion("other-sid", "no conflict")).assistant_message
+
+    proceed.set()
+    await task
+
+    @tool
+    def danger() -> str:
+        return "ran"
+
+    class _AskAuth:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            return Ask(InteractionRequest(kind="tool_approval"))
+
+    r_pause = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(tool_calls=(ToolCall(id="c1", name="danger"),)),
+                ScriptedTurn(text="resumed ok"),
+            ]
+        ),
+        store=store,
+        tools=[danger],
+        authorizer=_AskAuth(),
+        interaction=channel,
+    )
+    paused = await r_pause.run_to_completion("pause-sid", "go")
+    assert paused.paused is not None
+    resumed = await r_pause.resume_to_completion(
+        "pause-sid",
+        paused.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused.paused.interaction_id, decision="approve"
+        ),
+    )
+    assert (
+        resumed.assistant_message
+        and text_content(resumed.assistant_message) == "resumed ok"
+    )
+
+    q_store = InMemorySessionStore(session_lock=InProcessSessionLock(wait=True))
+    q_runner = AgentRunner(
+        model=FakeModelClient(
+            [ScriptedTurn(text="first"), ScriptedTurn(text="second")]
+        ),
+        store=q_store,
+    )
+    out1, out2 = await asyncio.gather(
+        q_runner.run_to_completion("q-sid", "m1"),
+        q_runner.run_to_completion("q-sid", "m2"),
+    )
+    assert out1.assistant_message and out2.assistant_message
+    assert len(await q_store.get_messages("q-sid")) == 4
+
+
+async def test_rate_limit_backoff_and_retry_after_cap_abort() -> None:
+    model_ok = FakeModelClient(
+        [
+            ScriptedTurn(
+                error=RateLimitError(
+                    "429 slow down", code="rate_limit", retry_after=0.01
+                )
+            ),
+            ScriptedTurn(
+                error=TransientModelError("502 gateway", code="upstream_error")
+            ),
+            ScriptedTurn(text="recovered"),
+        ]
+    )
+    res = await AgentRunner(
+        model=model_ok,
+        default_options=RunOptions(
+            model_retries=3, model_retry_delay=0.02, model_retry_max_delay=0.05
+        ),
+    ).run_to_completion("t-rl-ok", "hi")
+    assert res.assistant_message and text_content(res.assistant_message) == "recovered"
+    rollbacks = [e for e in res.events if isinstance(e, TurnRollbackEvent)]
+    assert [r.reason for r in rollbacks] == ["rate_limit", "transient_error"]
+    assert rollbacks[0].attempt == 1 and rollbacks[0].delay == 0.01
+    assert rollbacks[1].attempt == 2 and 0.02 <= rollbacks[1].delay <= 0.04
+
+    model_too_long = FakeModelClient(
+        [
+            ScriptedTurn(
+                error=RateLimitError(
+                    "come back in 2m", code="rate_limit", retry_after=120.0
+                )
+            ),
+            ScriptedTurn(text="must not be called"),
+        ]
+    )
+    runner_cap = AgentRunner(
+        model=model_too_long,
+        default_options=RunOptions(model_retries=3, model_retry_max_delay=5.0),
+    )
+    with pytest.raises(RateLimitError):
+        await runner_cap.run_to_completion("t-rl-abort", "hi")
+    assert len(model_too_long.requests) == 1
+
+
+async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() -> None:
+    active = 0
+    peak = 0
+    started_order: list[str] = []
+    allow_finished = asyncio.Event()
+    channel = InProcessInteractionChannel()
+
+    class _Obs(NullObserver):
+        async def on_tool_start(self, session_id: str, call: ToolCall) -> None:
+            started_order.append(f"obs:{call.id}")
+
+    @tool
+    async def work(tag: str) -> str:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        if tag == "allowed":
+            allow_finished.set()
+        return f"done:{tag}"
+
+    m_cap = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=tuple(
+                    ToolCall(id=f"c{i}", name="work", arguments={"tag": f"t{i}"})
+                    for i in range(6)
+                )
+            ),
+            ScriptedTurn(text="all 6 done"),
+        ]
+    )
+    res_cap = await AgentRunner(
+        model=m_cap,
+        tools=[work],
+        observer=_Obs(),
+        default_options=RunOptions(max_tool_concurrency=2),
+    ).run_to_completion("t-sem", "fanout")
+    assert peak == 2
+    assert len([e for e in res_cap.events if isinstance(e, ToolCallStartEvent)]) == 6
+    assert len(started_order) == 6
+
+    class _AskFirst:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            if call.arguments.get("tag") == "needs_approval":
+                return Ask(InteractionRequest(kind="tool_approval"))
+            return Allow()
+
+    r_appr = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(
+                    tool_calls=(
+                        ToolCall(
+                            id="c_ask", name="work", arguments={"tag": "needs_approval"}
+                        ),
+                        ToolCall(id="c_ok", name="work", arguments={"tag": "allowed"}),
+                    )
+                ),
+                ScriptedTurn(text="both finished"),
+            ]
+        ),
+        tools=[work],
+        authorizer=_AskFirst(),
+        interaction=channel,
+        default_options=RunOptions(max_tool_concurrency=1),
+    )
+    async for ev in r_appr.run("t-sem-appr", "go"):
+        if isinstance(ev, InteractionRequestedEvent):
+            await asyncio.wait_for(allow_finished.wait(), timeout=1.0)
+            channel.resolve(
+                InteractionResponse(
+                    interaction_id=ev.pending.interaction_id, decision="approve"
+                )
+            )
+
+
+async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
+    @tool
+    def noop() -> str:
+        return "ok"
+
+    store = InMemorySessionStore()
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                text="turn1",
+                usage=Usage(input_tokens=60, output_tokens=10, total_tokens=70),
+            ),
+            ScriptedTurn(
+                text="Summary of turn 1.",
+                usage=Usage(input_tokens=20, output_tokens=10, total_tokens=30),
+            ),
+            ScriptedTurn(
+                text="cut",
+                finish_reason="length",
+                usage=Usage(input_tokens=15, output_tokens=10, total_tokens=25),
+            ),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c1", name="noop"),),
+                usage=Usage(input_tokens=30, output_tokens=10, total_tokens=40),
+            ),
+            ScriptedTurn(
+                text="final",
+                usage=Usage(input_tokens=40, output_tokens=15, total_tokens=55),
+            ),
+        ],
+        context_window=100,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[noop],
+        compactor=ThresholdCompactor(threshold=0.5),
+    )
+    r1 = await runner.run_to_completion("t-usage", "u1")
+    assert r1.usage == Usage(input_tokens=60, output_tokens=10, total_tokens=70)
+
+    r2 = await runner.run_to_completion("t-usage", "u2")
+    assert r2.usage == Usage(input_tokens=105, output_tokens=45, total_tokens=150)
+    assert r2.assistant_message and r2.assistant_message.usage == Usage(
+        input_tokens=40, output_tokens=15, total_tokens=55
+    )
+    cmp_ev = next(e for e in r2.events if isinstance(e, CompactedEvent))
+    assert cmp_ev.usage == Usage(input_tokens=20, output_tokens=10, total_tokens=30)
+
+    class _DupUsageStreamModel(BaseModelClient):
+        @property
+        def origin(self) -> tuple[str, ...]:
+            return ("fake", "dup")
+
+        async def stream(self, request):
+            u = Usage(input_tokens=10, output_tokens=5, total_tokens=15)
+            yield UsageEvent(usage=u)
+            yield TextDeltaEvent(delta="hi")
+            yield UsageEvent(usage=u)
+            yield ModelCompletedEvent(
+                message=AssistantMessage.from_content("hi", usage=u)
+            )
+
+    dup_res = await AgentRunner(model=_DupUsageStreamModel()).run_to_completion(
+        "t-dup-u", "hi"
+    )
+    assert dup_res.usage == Usage(input_tokens=10, output_tokens=5, total_tokens=15)
+
+    p_store = InMemorySessionStore()
+    p_chan = DurableInteractionChannel(p_store)
+
+    class _AskAll:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            return Ask(InteractionRequest(kind="tool_approval"))
+
+    p_runner = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(
+                    tool_calls=(ToolCall(id="c_p", name="noop"),),
+                    usage=Usage(input_tokens=80, output_tokens=20, total_tokens=100),
+                )
+            ]
+        ),
+        store=p_store,
+        tools=[noop],
+        authorizer=_AskAll(),
+        interaction=p_chan,
+    )
+    paused = await p_runner.run_to_completion("t-p-u", "run")
+    assert paused.paused is not None
+    stopped_resume = await p_runner.resume_to_completion(
+        "t-p-u",
+        paused.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused.paused.interaction_id,
+            decision="cancel",
+            stop=True,
+        ),
+    )
+    assert stopped_resume.usage is None

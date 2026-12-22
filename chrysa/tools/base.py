@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
@@ -78,6 +79,11 @@ class Tool:
     parameters: dict[str, Any]
     handler: ToolHandler
     validate_args: bool = True
+    timeout: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout is not None and self.timeout <= 0:
+            raise ValueError("Tool timeout must be > 0 or None")
 
     def to_spec(self) -> ToolSpec:
         return ToolSpec(
@@ -95,8 +101,13 @@ class Tool:
             if err is not None:
                 return ToolResult.error(f"Invalid arguments for '{self.name}': {err}")
         try:
-            return await self.handler(arguments, call_ctx)
+            async with asyncio.timeout(self.timeout) as cm:
+                return await self.handler(arguments, call_ctx)
         except Exception as exc:
+            if isinstance(exc, TimeoutError) and cm.expired():
+                return ToolResult.error(
+                    f"Tool '{self.name}' timed out after {self.timeout:g}s"
+                )
             return ToolResult.error(f"Tool '{self.name}' failed: {exc}")
 
 
@@ -183,6 +194,7 @@ def tool(
     description: str | None = None,
     args_schema: type[BaseModel] | dict[str, Any] | None = None,
     validate_args: bool = True,
+    timeout: float | None = None,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
@@ -193,6 +205,7 @@ def tool(
     description: str | None = None,
     args_schema: type[BaseModel] | dict[str, Any] | None = None,
     validate_args: bool = True,
+    timeout: float | None = None,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Decorator turning a sync or async Python function into a Chrysa Tool.
 
@@ -216,7 +229,11 @@ def tool(
                 call_kwargs = dict(args)
             if ctx_param is not None:
                 call_kwargs[ctx_param] = ctx
-            out = await func(**call_kwargs) if is_async else func(**call_kwargs)
+            out = (
+                await func(**call_kwargs)
+                if is_async
+                else await asyncio.to_thread(func, **call_kwargs)
+            )
             return ToolResult.from_value(out)
 
         return Tool(
@@ -225,6 +242,7 @@ def tool(
             parameters=schema,
             handler=_handler,
             validate_args=validate_args,
+            timeout=timeout,
         )
 
     if fn is not None:

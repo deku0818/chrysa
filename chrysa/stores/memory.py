@@ -15,6 +15,7 @@ from chrysa.stores.base import (
     encode_record,
 )
 from chrysa.stores.codec import PayloadCodec
+from chrysa.stores.lock import SessionLock
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message
 
@@ -22,8 +23,13 @@ from chrysa.types.messages import Message
 class InMemorySessionStore(BaseSessionStore):
     """Process-local store that still round-trips every record through the codec."""
 
-    def __init__(self, codec: PayloadCodec | None = None) -> None:
-        super().__init__(codec)
+    def __init__(
+        self,
+        codec: PayloadCodec | None = None,
+        *,
+        session_lock: SessionLock | None = None,
+    ) -> None:
+        super().__init__(codec, session_lock=session_lock)
         self._sessions: dict[str, bytes] = {}
         self._messages: dict[str, list[tuple[int, bytes]]] = {}
         self._compactions: dict[str, list[tuple[str, int, bytes]]] = {}

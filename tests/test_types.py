@@ -37,3 +37,35 @@ def test_xml_wrap_tag_is_idempotent() -> None:
     assert wrapped == "<system-reminder>\nkeep going\n</system-reminder>"
     assert wrap_tag(REMINDER_TAG, wrapped) == wrapped
     assert wrap_tag(COMPACT_TAG, "   ") == ""
+
+
+def test_usage_addition_aggregates_fields_and_nullable_total() -> None:
+    u1 = Usage(
+        input_tokens=100,
+        output_tokens=20,
+        cache_read_tokens=40,
+        cache_write_tokens=10,
+        reasoning_tokens=5,
+        total_tokens=120,
+    )
+    u2 = Usage(
+        input_tokens=50,
+        output_tokens=30,
+        cache_read_tokens=20,
+        cache_write_tokens=0,
+        reasoning_tokens=10,
+        total_tokens=80,
+    )
+    assert u1 + u2 == Usage(
+        input_tokens=150,
+        output_tokens=50,
+        cache_read_tokens=60,
+        cache_write_tokens=10,
+        reasoning_tokens=15,
+        total_tokens=200,
+    )
+
+    u_no_total = Usage(input_tokens=10, output_tokens=5, total_tokens=None)
+    assert (u1 + u_no_total).total_tokens is None
+    assert (u_no_total + u1).total_tokens is None
+    assert (u1 + u_no_total).input_tokens == 110

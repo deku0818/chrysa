@@ -198,4 +198,5 @@ class ThresholdCompactor(BaseCompactor):
         return CompactionRecord(
             up_to_seq=active.tail[-1].seq,
             message=UserMessage.synthetic(wrap_tag(COMPACT_TAG, compact_text)),
+            usage=reply.usage,
         )

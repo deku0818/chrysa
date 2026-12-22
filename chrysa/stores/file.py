@@ -24,6 +24,7 @@ from chrysa.stores.base import (
     encode_record,
 )
 from chrysa.stores.codec import PayloadCodec
+from chrysa.stores.lock import SessionLock
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message
 
@@ -104,9 +105,13 @@ class FileSessionStore(BaseSessionStore):
     """
 
     def __init__(
-        self, root_dir: str | Path, *, codec: PayloadCodec | None = None
+        self,
+        root_dir: str | Path,
+        *,
+        codec: PayloadCodec | None = None,
+        session_lock: SessionLock | None = None,
     ) -> None:
-        super().__init__(codec)
+        super().__init__(codec, session_lock=session_lock)
         self.root_dir = Path(root_dir)
         self._locks: dict[str, asyncio.Lock] = {}
 

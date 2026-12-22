@@ -18,6 +18,7 @@ from chrysa.stores.base import (
     encode_record,
 )
 from chrysa.stores.codec import PayloadCodec
+from chrysa.stores.lock import SessionLock
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message
 
@@ -147,8 +148,9 @@ class SqlSessionStore(BaseSessionStore):
         schemas: Sequence[TableSchema],
         *,
         codec: PayloadCodec | None = None,
+        session_lock: SessionLock | None = None,
     ) -> None:
-        super().__init__(codec)
+        super().__init__(codec, session_lock=session_lock)
         self._db = backend
         self._schemas = tuple(schemas)
 

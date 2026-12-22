@@ -10,9 +10,13 @@ from chrysa.types.events import RuntimeEvent
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import AssistantMessage, Usage, UserMessage
 
-DEFAULT_RETRY_PROMPT = (
-    "Your previous response was cut off due to the output token limit. "
-    "Continue cleanly without repeating already completed content."
+DEFAULT_CONTINUE_PROMPT = (
+    "上一条回复因达到单次输出长度上限{limit_hint}而中断。"
+    "请紧接上一条回复的末尾继续输出剩余内容，不要重复已输出的部分，也不要添加开场白或过渡语。"
+)
+DEFAULT_TOOL_TRUNCATION_PROMPT = (
+    "上一次响应因达到单次输出长度上限{limit_hint}被截断，未完成的工具调用已被丢弃且未执行。"
+    "请将过大的工具调用拆分为多次更小的步骤执行。"
 )
 
 
@@ -72,11 +76,13 @@ class RunContext:
 @dataclass(frozen=True)
 class RunOptions:
     system_prompt: str | None = None
-    max_iterations: int = 50
-    output_retries: int = 4
-    stream_retries: int = 0
-    stream_retry_delay: float = 1.0
-    retry_prompt: str = DEFAULT_RETRY_PROMPT
+    max_iterations: int = 500
+    model_retries: int = 3
+    model_retry_delay: float = 1.0
+    model_retry_max_delay: float = 30.0
+    max_tool_concurrency: int | None = 8
+    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
+    tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
     tool_max_bytes: int = 64_000
     round_max_bytes: int | None = 200_000
     overflow_sink: OverflowSink | None = None
@@ -91,6 +97,18 @@ class RunOptions:
     enabled_tools: tuple[str, ...] | None = None
     disabled_tools: tuple[str, ...] | None = None
     batch_tool_approvals: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_iterations <= 0:
+            raise ValueError("max_iterations must be > 0")
+        if self.model_retries < 0:
+            raise ValueError("model_retries must be >= 0")
+        if self.model_retry_delay < 0:
+            raise ValueError("model_retry_delay must be >= 0")
+        if self.model_retry_max_delay < 0:
+            raise ValueError("model_retry_max_delay must be >= 0")
+        if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
+            raise ValueError("max_tool_concurrency must be > 0 or None")
 
 
 @dataclass(frozen=True)

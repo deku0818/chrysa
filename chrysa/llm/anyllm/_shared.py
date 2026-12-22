@@ -1,17 +1,25 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
+import httpx
 from any_llm import AnyLLM
 from any_llm.exceptions import (
     AnyLLMError,
     AuthenticationError as AnyLLMAuthError,
     ContextLengthExceededError,
+    GatewayTimeoutError,
+    InsufficientFundsError,
+    MissingApiKeyError,
     RateLimitError as AnyLLMRateLimitError,
+    UpstreamProviderError,
 )
 
 from chrysa.llm.base import (
@@ -58,8 +66,60 @@ _TRANSIENT_EXC_NAMES = frozenset(
         "ConnectTimeout",
         "ReadTimeout",
         "WriteError",
+        "ChunkedEncodingError",
+        "IncompleteRead",
     }
 )
+_TRANSIENT_STATUS_CODES = frozenset({408, 500, 502, 503, 504, 529})
+_TRANSIENT_ERROR_TYPES = frozenset({"overloaded_error", "server_error", "api_error"})
+_RETRY_HEADERS = (
+    ("retry-after", 1.0),
+    ("Retry-After", 1.0),
+    ("retry-after-ms", 0.001),
+    ("Retry-After-Ms", 0.001),
+)
+
+
+def _parse_retry_after(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(str(raw).strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _extract_retry_seconds(exc: Exception) -> float | None:
+    if (direct := _parse_retry_after(getattr(exc, "retry_after", None))) is not None:
+        return direct
+    for target in (exc, getattr(exc, "original_exception", None), exc.__cause__):
+        for headers in (
+            getattr(target, "headers", None),
+            getattr(getattr(target, "response", None), "headers", None),
+        ):
+            getter = getattr(headers, "get", None)
+            if not callable(getter):
+                continue
+            for key, scale in _RETRY_HEADERS:
+                if (parsed := _parse_retry_after(getter(key))) is not None:
+                    return parsed * scale
+    return None
+
+
+def _is_insufficient_quota(exc: Exception) -> bool:
+    fields = (getattr(exc, "code", None), getattr(exc, "error_type", None))
+    if any(str(v or "").lower() == "insufficient_quota" for v in fields):
+        return True
+    msg = str(exc).lower()
+    return "insufficient_quota" in msg or "exceeded your current quota" in msg
 
 
 def _is_transient_transport(exc: BaseException) -> bool:
@@ -67,30 +127,55 @@ def _is_transient_transport(exc: BaseException) -> bool:
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, (ConnectionError, TimeoutError)):
+        if isinstance(cur, (ConnectionError, TimeoutError, httpx.TransportError)):
             return True
         if type(cur).__name__ in _TRANSIENT_EXC_NAMES:
             return True
-        cur = cur.__cause__ or cur.__context__
+        orig = getattr(cur, "original_exception", None)
+        cur = (
+            (orig if isinstance(orig, BaseException) else None)
+            or cur.__cause__
+            or cur.__context__
+        )
     return False
 
 
 def translate_exception(exc: Exception) -> ModelError:
-    if isinstance(exc, ContextLengthExceededError):
-        return PromptTooLongError(str(exc), code="context_length_exceeded")
-    if isinstance(exc, AnyLLMRateLimitError):
-        return RateLimitError(str(exc), code="rate_limit")
-    if isinstance(exc, AnyLLMAuthError):
-        return AuthenticationError(str(exc), code="authentication")
-    if _is_transient_transport(exc):
-        return TransientModelError(str(exc), code=type(exc).__name__)
+    status = getattr(exc, "status_code", None)
     msg = str(exc)
-    if isinstance(exc, AnyLLMError) and any(
-        needle in msg.lower()
-        for needle in ("prompt is too long", "context length", "maximum context")
-    ):
+    if isinstance(exc, InsufficientFundsError) or status == 402:
+        return ModelError(msg, code="insufficient_funds")
+    if isinstance(exc, ContextLengthExceededError):
         return PromptTooLongError(msg, code="context_length_exceeded")
-    return ModelError(msg, code=type(exc).__name__)
+    if isinstance(exc, (AnyLLMAuthError, MissingApiKeyError)) or status in (401, 403):
+        return AuthenticationError(msg, code="authentication")
+    if isinstance(exc, AnyLLMRateLimitError) or status == 429:
+        if _is_insufficient_quota(exc):
+            return ModelError(msg, code="insufficient_quota")
+        return RateLimitError(
+            msg, code="rate_limit", retry_after=_extract_retry_seconds(exc)
+        )
+    if isinstance(exc, AnyLLMError):
+        if any(
+            k in msg.lower()
+            for k in ("prompt is too long", "context length", "maximum context")
+        ):
+            return PromptTooLongError(msg, code="context_length_exceeded")
+        etype = str(getattr(exc, "error_type", None) or "").lower()
+        if (
+            isinstance(exc, (UpstreamProviderError, GatewayTimeoutError))
+            or status in _TRANSIENT_STATUS_CODES
+            or etype in _TRANSIENT_ERROR_TYPES
+        ):
+            code = str(
+                getattr(exc, "code", None) or etype or status or type(exc).__name__
+            )
+            return TransientModelError(
+                msg, code=code, retry_after=_extract_retry_seconds(exc)
+            )
+    if _is_transient_transport(exc):
+        return TransientModelError(msg, code=type(exc).__name__)
+    return ModelError(msg, code=str(getattr(exc, "code", None) or type(exc).__name__))
 
 
 def extract_usage(raw_usage: Any) -> Usage:

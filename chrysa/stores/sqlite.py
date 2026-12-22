@@ -17,6 +17,7 @@ from chrysa.stores._sql import (
     session_schemas,
 )
 from chrysa.stores.codec import PayloadCodec
+from chrysa.stores.lock import SessionLock
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -106,10 +107,17 @@ class _SqliteBackend(SqlBackend):
 
 class SqliteSessionStore(SqlSessionStore):
     def __init__(
-        self, db_path: str | Path, *, codec: PayloadCodec | None = None
+        self,
+        db_path: str | Path,
+        *,
+        codec: PayloadCodec | None = None,
+        session_lock: SessionLock | None = None,
     ) -> None:
         super().__init__(
-            _SqliteBackend(str(db_path)), SQLITE_SESSION_SCHEMAS, codec=codec
+            _SqliteBackend(str(db_path)),
+            SQLITE_SESSION_SCHEMAS,
+            codec=codec,
+            session_lock=session_lock,
         )
 
 

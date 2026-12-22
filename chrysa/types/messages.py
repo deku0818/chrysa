@@ -93,6 +93,23 @@ class Usage:
             return self.total_tokens
         return self.input_tokens + self.output_tokens
 
+    def __add__(self, other: Usage) -> Usage:
+        if not isinstance(other, Usage):
+            return NotImplemented
+        total = (
+            self.total_tokens + other.total_tokens
+            if self.total_tokens is not None and other.total_tokens is not None
+            else None
+        )
+        return Usage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+            total_tokens=total,
+        )
+
 
 def _normalize_blocks(
     content: str | Sequence[ContentBlock],

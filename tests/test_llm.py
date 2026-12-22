@@ -1,21 +1,34 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from any_llm import AnyLLM
 from any_llm.exceptions import (
     ContextLengthExceededError,
+    GatewayTimeoutError,
+    InsufficientFundsError,
+    MissingApiKeyError,
+    ProviderError,
     RateLimitError as AnyRateLimit,
+    UnsupportedParameterError,
+    UpstreamProviderError,
 )
 
 from chrysa.llm import (
     AnyLLMClient,
+    AuthenticationError,
     ModelCompletedEvent,
+    ModelError,
     ModelRequest,
     PromptTooLongError,
     RateLimitError,
     ToolSpec,
+    TransientModelError,
     strip_foreign_reasoning,
 )
 from chrysa.testing import FakeModelClient, ModelClientContract, ScriptedTurn
@@ -948,3 +961,102 @@ async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:
     assert items[-1]["type"] == "function_call_output"
     assert isinstance(items[-1]["output"], list)
     assert items[-1]["output"][1]["type"] == "input_image"
+
+
+async def test_anyllm_precise_exception_hierarchy_retry_after_and_default_zero_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert issubclass(RateLimitError, TransientModelError)
+
+    async def _raise(err: Exception) -> ModelError:
+        client = AnyLLMClient("openai", "gpt-5", client=_StubAnyLLM(error=err))
+        with pytest.raises(ModelError) as info:
+            await client.complete(
+                ModelRequest(messages=(UserMessage.from_content("x"),))
+            )
+        return info.value
+
+    funds = await _raise(InsufficientFundsError("no balance", status_code=402))
+    assert type(funds) is ModelError and funds.code == "insufficient_funds"
+
+    quota = await _raise(
+        AnyRateLimit(
+            "You exceeded your current quota",
+            status_code=429,
+            code="insufficient_quota",
+        )
+    )
+    assert type(quota) is ModelError and quota.code == "insufficient_quota"
+    assert isinstance(
+        await _raise(MissingApiKeyError("OPENAI_API_KEY", "openai")),
+        AuthenticationError,
+    )
+
+    rl_num = AnyRateLimit("slow down", status_code=429)
+    rl_num.retry_after = "3.5"
+    e_num = await _raise(rl_num)
+    assert isinstance(e_num, RateLimitError) and e_num.retry_after == 3.5
+
+    rl_date = AnyRateLimit("slow down", status_code=429)
+    rl_date.retry_after = format_datetime(
+        datetime.now(UTC) + timedelta(seconds=12), usegmt=True
+    )
+    e_date = await _raise(rl_date)
+    assert isinstance(e_date, RateLimitError) and e_date.retry_after is not None
+    assert 5.0 <= e_date.retry_after <= 15.0
+
+    rl_past = AnyRateLimit("slow down", status_code=429)
+    rl_past.retry_after = format_datetime(
+        datetime.now(UTC) - timedelta(seconds=30), usegmt=True
+    )
+    e_past = await _raise(rl_past)
+    assert isinstance(e_past, RateLimitError) and e_past.retry_after == 0.0
+
+    raw_hdr_exc = ProviderError(
+        "throttled", status_code=429, original_exception=Exception("orig")
+    )
+    raw_hdr_exc.original_exception.response = SimpleNamespace(  # type: ignore[attr-defined]
+        headers={"Retry-After-Ms": "1500"}
+    )
+    e_ms = await _raise(raw_hdr_exc)
+    assert isinstance(e_ms, RateLimitError) and e_ms.retry_after == 1.5
+
+    for transient_src in (
+        UpstreamProviderError("bad gateway", status_code=502),
+        GatewayTimeoutError("gateway timeout", status_code=504),
+        ProviderError("overloaded", status_code=529),
+        ProviderError(
+            "stream overloaded", status_code=200, error_type="overloaded_error"
+        ),
+        ProviderError(
+            "read timed out",
+            status_code=None,
+            original_exception=httpx.ReadTimeout("timed out"),
+        ),
+        httpx.PoolTimeout("pool exhausted"),
+    ):
+        err = await _raise(transient_src)
+        assert isinstance(err, TransientModelError) and not isinstance(
+            err, RateLimitError
+        )
+
+    created_calls: list[dict[str, Any]] = []
+    stub_instance = _StubAnyLLM()
+
+    def _fake_create(provider: str, **kwargs: Any) -> Any:
+        created_calls.append({"provider": provider, **kwargs})
+        if provider == "no_retry_provider" and "max_retries" in kwargs:
+            raise UnsupportedParameterError("max_retries", provider)
+        return stub_instance
+
+    monkeypatch.setattr(AnyLLM, "create", _fake_create)
+    AnyLLMClient("openai", "gpt-5", api_key="k")
+    assert created_calls[-1]["max_retries"] == 0
+
+    created_calls.clear()
+    AnyLLMClient("no_retry_provider", "m1", api_key="k")
+    assert len(created_calls) == 2 and "max_retries" not in created_calls[1]
+
+    created_calls.clear()
+    AnyLLMClient("openai", "gpt-5", api_key="k", max_retries=4)
+    assert created_calls[-1]["max_retries"] == 4

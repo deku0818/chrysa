@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import operator
+import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import reduce
 from typing import Any, assert_never
@@ -32,6 +34,7 @@ from chrysa.llm.base import (
     ModelError,
     ModelRequest,
     PromptTooLongError,
+    RateLimitError,
     TransientModelError,
 )
 from chrysa.observability.base import NullObserver, RunObserver
@@ -49,6 +52,8 @@ from chrysa.types.events import (
     InteractionRequestedEvent,
     InteractionResolvedEvent,
     InterjectionEvent,
+    OutputTruncatedEvent,
+    RollbackReason,
     RunPausedEvent,
     RuntimeEvent,
     TextDeltaEvent,
@@ -193,8 +198,33 @@ def _drain_interjections(session_id: str, ctx: RunContext) -> InterjectionEvent 
     return InterjectionEvent(session_id=session_id, messages=tuple(interjections))
 
 
-def _retry_delay(opts: RunOptions, attempt: int) -> float:
-    return opts.stream_retry_delay * attempt
+def _add_usage(total: Usage | None, delta: Usage | None) -> Usage | None:
+    if delta is None:
+        return total
+    return delta if total is None else total + delta
+
+
+def _compute_retry_delay(
+    err: TransientModelError, opts: RunOptions, attempt: int
+) -> float | None:
+    if err.retry_after is not None:
+        return (
+            err.retry_after if err.retry_after <= opts.model_retry_max_delay else None
+        )
+    cap = min(opts.model_retry_delay * (2 ** (attempt - 1)), opts.model_retry_max_delay)
+    return random.uniform(cap * 0.5, cap) if cap > 0 else 0.0
+
+
+def _effective_output_limit(opts: RunOptions, message: AssistantMessage) -> int | None:
+    if opts.max_tokens and opts.max_tokens > 0:
+        return opts.max_tokens
+    if message.usage and message.usage.output_tokens > 0:
+        return message.usage.output_tokens
+    return None
+
+
+def _render_limit_prompt(template: str, limit: int | None) -> str:
+    return template.replace("{limit_hint}", f"（{limit} tokens）" if limit else "")
 
 
 def _turn_complete(
@@ -203,7 +233,7 @@ def _turn_complete(
     return TurnEndEvent(
         session_id=session_id,
         assistant_message=message,
-        usage=usage if usage is not None else message.usage if message else None,
+        usage=usage,
     )
 
 
@@ -254,89 +284,102 @@ class AgentRunner:
         opts = options or self.default_options
         ctx = context or RunContext(session_id=session_id)
 
-        if await self.store.get_session(session_id) is None:
-            await self.hooks.dispatch_collect(
-                self._hook_ctx("SessionStart", session_id, (), ctx)
-            )
-        else:
-            await self._recover_stale_state(session_id)
+        async with self.store.acquire_session(session_id):
+            if await self.store.get_session(session_id) is None:
+                await self.hooks.dispatch_collect(
+                    self._hook_ctx("SessionStart", session_id, (), ctx)
+                )
+            else:
+                await self._recover_stale_state(session_id)
 
-        if user_input is None:
-            yield await self._emit(
-                session_id, TurnStartEvent(session_id=session_id, user_message_id="")
+            if user_input is None:
+                yield await self._emit(
+                    session_id,
+                    TurnStartEvent(session_id=session_id, user_message_id=""),
+                )
+                async for ev in self._run_loop(session_id, opts, ctx):
+                    yield ev
+                return
+
+            if isinstance(user_input, str):
+                batch = [UserMessage.from_content(user_input)]
+            elif isinstance(user_input, UserMessage):
+                batch = [user_input]
+            else:
+                batch = list(user_input)
+                if not batch:
+                    raise ValueError("user_input sequence must not be empty")
+            leading, user_msg = batch[:-1], batch[-1]
+
+            history = await self._active(session_id)
+            submit_ctx = self._hook_ctx(
+                "UserPromptSubmit",
+                session_id,
+                (*history, *leading, user_msg),
+                ctx,
             )
-            async for ev in self._run_loop(session_id, opts, ctx):
+            results = await self.hooks.dispatch_collect(submit_ctx)
+            block = next((r for r in results if isinstance(r, HookBlock)), None)
+            if block is not None:
+                yield await self._emit(
+                    session_id,
+                    ErrorEvent(
+                        message=block.reason or "Blocked by hook", code="hook_blocked"
+                    ),
+                )
+                yield await self._emit(session_id, _turn_complete(session_id, None))
+                return
+
+            additions = [
+                r
+                for r in results
+                if isinstance(r, HookAdditionalContext) and r.render()
+            ]
+            if additions:
+                user_msg = replace(
+                    user_msg,
+                    injected=(
+                        *(TextBlock(r.render()) for r in additions),
+                        *user_msg.injected,
+                    ),
+                    meta=reduce(
+                        operator.or_, (r.meta for r in additions), user_msg.meta
+                    ),
+                )
+            injected_msg = (
+                await self.context_injector.inject(
+                    user_msg, (*history, *leading), submit_ctx
+                )
+                if self.context_injector is not None
+                else user_msg
+            )
+
+            compacted = False
+            initial_usage: Usage | None = None
+            async for ev in self._compact(
+                session_id, opts, ctx, force=False, pending=(*leading, injected_msg)
+            ):
+                if isinstance(ev, CompactedEvent):
+                    compacted = True
+                    initial_usage = _add_usage(initial_usage, ev.usage)
                 yield ev
-            return
 
-        if isinstance(user_input, str):
-            batch = [UserMessage.from_content(user_input)]
-        elif isinstance(user_input, UserMessage):
-            batch = [user_input]
-        else:
-            batch = list(user_input)
-            if not batch:
-                raise ValueError("user_input sequence must not be empty")
-        leading, user_msg = batch[:-1], batch[-1]
-
-        history = await self._active(session_id)
-        submit_ctx = self._hook_ctx(
-            "UserPromptSubmit",
-            session_id,
-            (*history, *leading, user_msg),
-            ctx,
-        )
-        results = await self.hooks.dispatch_collect(submit_ctx)
-        block = next((r for r in results if isinstance(r, HookBlock)), None)
-        if block is not None:
+            final_msg = user_msg if compacted else injected_msg
+            await self.store.append_messages(
+                session_id, [*leading, final_msg], workspace=ctx.workspace or None
+            )
             yield await self._emit(
                 session_id,
-                ErrorEvent(
-                    message=block.reason or "Blocked by hook", code="hook_blocked"
-                ),
+                TurnStartEvent(session_id=session_id, user_message_id=final_msg.id),
             )
-            yield await self._emit(session_id, _turn_complete(session_id, None))
-            return
-
-        additions = [
-            r for r in results if isinstance(r, HookAdditionalContext) and r.render()
-        ]
-        if additions:
-            user_msg = replace(
-                user_msg,
-                injected=(
-                    *(TextBlock(r.render()) for r in additions),
-                    *user_msg.injected,
-                ),
-                meta=reduce(operator.or_, (r.meta for r in additions), user_msg.meta),
-            )
-        injected_msg = (
-            await self.context_injector.inject(
-                user_msg, (*history, *leading), submit_ctx
-            )
-            if self.context_injector is not None
-            else user_msg
-        )
-
-        compacted = False
-        async for ev in self._compact(
-            session_id, opts, ctx, force=False, pending=(*leading, injected_msg)
-        ):
-            compacted = compacted or isinstance(ev, CompactedEvent)
-            yield ev
-
-        final_msg = user_msg if compacted else injected_msg
-        await self.store.append_messages(
-            session_id, [*leading, final_msg], workspace=ctx.workspace or None
-        )
-        yield await self._emit(
-            session_id,
-            TurnStartEvent(session_id=session_id, user_message_id=final_msg.id),
-        )
-        async for ev in self._run_loop(
-            session_id, opts, ctx, skip_initial_compact=True
-        ):
-            yield ev
+            async for ev in self._run_loop(
+                session_id,
+                opts,
+                ctx,
+                skip_initial_compact=True,
+                initial_usage=initial_usage,
+            ):
+                yield ev
 
     async def resume(
         self,
@@ -350,99 +393,100 @@ class AgentRunner:
         opts = options or self.default_options
         ctx = context or RunContext(session_id=session_id)
 
-        pending = await self.store.get_pending(session_id, interaction_id)
-        if pending is None:
-            raise ValueError(
-                f"No pending interaction {interaction_id!r} for session {session_id!r}"
-            )
-        await self.store.clear_pending(session_id, interaction_id)
-        yield await self._emit(
-            session_id,
-            InteractionResolvedEvent(
-                interaction_id=interaction_id, decision=response.decision
-            ),
-        )
-
-        active = await self._active(session_id)
-        dangling = _dangling_tool_calls(active)
-        call = next((tc for tc in dangling if tc.id == pending.tool_call_id), None)
-        last_assistant = _last_assistant(active)
-
-        if response.stop:
-            await self.store.clear_pending(session_id)
-            if dangling:
-                stopped_calls = [
-                    (
-                        tc,
-                        _interaction_answer(pending, response)
-                        if tc.id == pending.tool_call_id
-                        else ToolResult.error("Turn stopped."),
-                    )
-                    for tc in dangling
-                ]
-                async for ev in self._persist_tool_results(
-                    session_id, stopped_calls, opts
-                ):
-                    yield ev
+        async with self.store.acquire_session(session_id):
+            pending = await self.store.get_pending(session_id, interaction_id)
+            if pending is None:
+                raise ValueError(
+                    f"No pending interaction {interaction_id!r} for session {session_id!r}"
+                )
+            await self.store.clear_pending(session_id, interaction_id)
             yield await self._emit(
-                session_id, _turn_complete(session_id, last_assistant)
+                session_id,
+                InteractionResolvedEvent(
+                    interaction_id=interaction_id, decision=response.decision
+                ),
             )
-            return
 
-        if call is not None:
-            if pending.stage == "authorize" and response.approved:
+            active = await self._active(session_id)
+            dangling = _dangling_tool_calls(active)
+            call = next((tc for tc in dangling if tc.id == pending.tool_call_id), None)
+            last_assistant = _last_assistant(active)
+
+            if response.stop:
+                await self.store.clear_pending(session_id)
+                if dangling:
+                    stopped_calls = [
+                        (
+                            tc,
+                            _interaction_answer(pending, response)
+                            if tc.id == pending.tool_call_id
+                            else ToolResult.error("Turn stopped."),
+                        )
+                        for tc in dangling
+                    ]
+                    async for ev in self._persist_tool_results(
+                        session_id, stopped_calls, opts
+                    ):
+                        yield ev
+                yield await self._emit(
+                    session_id, _turn_complete(session_id, last_assistant)
+                )
+                return
+
+            if call is not None:
+                if pending.stage == "authorize" and response.approved:
+                    halted = False
+                    async for ev in self._run_tools(
+                        session_id,
+                        [call],
+                        opts,
+                        ctx,
+                        authorized=True,
+                        assistant_message=last_assistant,
+                    ):
+                        halted = halted or isinstance(ev, _HALTING)
+                        yield ev
+                    if halted:
+                        return
+                else:
+                    raw_answer = _interaction_answer(pending, response)
+                    async for ev in self._persist_tool_results(
+                        session_id, [(call, raw_answer)], opts
+                    ):
+                        yield ev
+
+            still_pending = await self.store.list_pending(session_id)
+            if still_pending:
+                yield await self._emit(
+                    session_id,
+                    RunPausedEvent(session_id=session_id, pending=still_pending[0]),
+                )
+                return
+
+            remaining = _dangling_tool_calls(await self._active(session_id))
+            if remaining:
                 halted = False
                 async for ev in self._run_tools(
-                    session_id,
-                    [call],
-                    opts,
-                    ctx,
-                    authorized=True,
-                    assistant_message=last_assistant,
+                    session_id, remaining, opts, ctx, assistant_message=last_assistant
                 ):
                     halted = halted or isinstance(ev, _HALTING)
                     yield ev
                 if halted:
                     return
-            else:
-                raw_answer = _interaction_answer(pending, response)
-                async for ev in self._persist_tool_results(
-                    session_id, [(call, raw_answer)], opts
-                ):
-                    yield ev
 
-        still_pending = await self.store.list_pending(session_id)
-        if still_pending:
-            yield await self._emit(
-                session_id,
-                RunPausedEvent(session_id=session_id, pending=still_pending[0]),
-            )
-            return
-
-        remaining = _dangling_tool_calls(await self._active(session_id))
-        if remaining:
-            halted = False
-            async for ev in self._run_tools(
-                session_id, remaining, opts, ctx, assistant_message=last_assistant
+            if (
+                pending.stage == "authorize"
+                and not response.approved
+                and last_assistant is not None
+                and len(last_assistant.tool_calls) == 1
             ):
-                halted = halted or isinstance(ev, _HALTING)
-                yield ev
-            if halted:
+                yield await self._emit(
+                    session_id, _turn_complete(session_id, last_assistant)
+                )
                 return
 
-        if (
-            pending.stage == "authorize"
-            and not response.approved
-            and last_assistant is not None
-            and len(last_assistant.tool_calls) == 1
-        ):
-            yield await self._emit(
-                session_id, _turn_complete(session_id, last_assistant)
-            )
-            return
-
-        async for ev in self._run_loop(session_id, opts, ctx):
-            yield ev
+            async for ev in self._run_loop(session_id, opts, ctx):
+                yield ev
 
     async def _collect_result(
         self,
@@ -453,12 +497,17 @@ class AgentRunner:
         events: list[RuntimeEvent] = []
         ended: TurnEndEvent | None = None
         paused: PendingInteraction | None = None
-        async for ev in stream:
-            events.append(ev)
-            if isinstance(ev, TurnEndEvent):
-                ended = ev
-            elif isinstance(ev, RunPausedEvent):
-                paused = ev.pending
+        try:
+            async for ev in stream:
+                events.append(ev)
+                if isinstance(ev, TurnEndEvent):
+                    ended = ev
+                elif isinstance(ev, RunPausedEvent):
+                    paused = ev.pending
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()
         return RunResult(
             session_id=session_id,
             assistant_message=ended.assistant_message if ended else None,
@@ -509,21 +558,21 @@ class AgentRunner:
         context: RunContext | None = None,
     ) -> CompactedEvent | None:
         """Offline manual compaction entry point (bypasses token threshold)."""
-        if context is None:
-            session = await self.store.get_session(session_id)
-            ctx = RunContext(
-                session_id=session_id,
-                workspace=session.workspace if session is not None else "",
-            )
-        else:
+        async with self.store.acquire_session(session_id):
             ctx = context
-        compacted: CompactedEvent | None = None
-        async for ev in self._compact(
-            session_id, options or self.default_options, ctx, force=True
-        ):
-            if isinstance(ev, CompactedEvent):
-                compacted = ev
-        return compacted
+            if ctx is None:
+                session = await self.store.get_session(session_id)
+                ctx = RunContext(
+                    session_id=session_id,
+                    workspace=session.workspace if session is not None else "",
+                )
+            compacted: CompactedEvent | None = None
+            async for ev in self._compact(
+                session_id, options or self.default_options, ctx, force=True
+            ):
+                if isinstance(ev, CompactedEvent):
+                    compacted = ev
+            return compacted
 
     # ── Shared helpers ──
 
@@ -614,7 +663,7 @@ class AgentRunner:
         )
         base_request = self._build_request((), await self._tools(opts), opts)
         record = None
-        for attempt in range(opts.stream_retries + 1):
+        for attempt in range(opts.model_retries + 1):
             try:
                 record = await self.compactor.compact(
                     active, model=self.model, base_request=base_request, force=force
@@ -624,9 +673,10 @@ class AgentRunner:
                 await self.observer.on_error(session_id, exc)
                 if (
                     isinstance(exc, TransientModelError)
-                    and attempt < opts.stream_retries
+                    and attempt < opts.model_retries
+                    and (delay := _compute_retry_delay(exc, opts, attempt + 1))
+                    is not None
                 ):
-                    delay = _retry_delay(opts, attempt + 1)
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
@@ -646,7 +696,9 @@ class AgentRunner:
             yield await self._emit(
                 session_id,
                 CompactedEvent(
-                    up_to_seq=record.up_to_seq, message_id=record.message.id
+                    up_to_seq=record.up_to_seq,
+                    message_id=record.message.id,
+                    usage=record.usage,
                 ),
             )
         yield await self._emit(
@@ -665,30 +717,38 @@ class AgentRunner:
         ctx: RunContext,
         *,
         skip_initial_compact: bool = False,
+        initial_usage: Usage | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
-        output_retries = 0
-        stream_retries = 0
+        tool_truncation_reminder: str | None = None
+        model_retries = 0
         malformed_retried = False
         ptl_retried = False
         compact_due = not skip_initial_compact
         stop_hook_active = False
         last: AssistantMessage | None = None
+        total_usage: Usage | None = initial_usage
 
         for _ in range(opts.max_iterations):
             if ctx.drain_token is not None and ctx.drain_token.is_draining:
-                yield await self._emit(session_id, _turn_complete(session_id, last))
+                yield await self._emit(
+                    session_id, _turn_complete(session_id, last, total_usage)
+                )
                 return
 
             if compact_due:
                 compact_due = False
                 async for ev in self._compact(session_id, opts, ctx, force=False):
+                    if isinstance(ev, CompactedEvent):
+                        total_usage = _add_usage(total_usage, ev.usage)
                     yield ev
 
             tools = await self._tools(opts)
             messages = await self._active(session_id)
-            if output_retries:
+            if tool_truncation_reminder is not None:
                 messages.append(
-                    UserMessage.synthetic(wrap_tag(REMINDER_TAG, opts.retry_prompt))
+                    UserMessage.synthetic(
+                        wrap_tag(REMINDER_TAG, tool_truncation_reminder)
+                    )
                 )
             request = self._build_request(messages, tools, opts)
 
@@ -711,7 +771,9 @@ class AgentRunner:
                 if not ptl_retried:
                     compacted = False
                     async for ev in self._compact(session_id, opts, ctx, force=True):
-                        compacted = compacted or isinstance(ev, CompactedEvent)
+                        if isinstance(ev, CompactedEvent):
+                            compacted = True
+                            total_usage = _add_usage(total_usage, ev.usage)
                         yield ev
                     if compacted:
                         ptl_retried = True
@@ -722,15 +784,21 @@ class AgentRunner:
                 raise
             except TransientModelError as err:
                 await self.observer.on_error(session_id, err)
-                if stream_retries < opts.stream_retries:
-                    stream_retries += 1
-                    delay = _retry_delay(opts, stream_retries)
+                if (
+                    model_retries < opts.model_retries
+                    and (delay := _compute_retry_delay(err, opts, model_retries + 1))
+                    is not None
+                ):
+                    model_retries += 1
+                    reason: RollbackReason = (
+                        "rate_limit"
+                        if isinstance(err, RateLimitError)
+                        else "transient_error"
+                    )
                     yield await self._emit(
                         session_id,
                         TurnRollbackEvent(
-                            reason="transient_error",
-                            attempt=stream_retries,
-                            delay=delay,
+                            reason=reason, attempt=model_retries, delay=delay
                         ),
                     )
                     if delay > 0:
@@ -756,24 +824,54 @@ class AgentRunner:
             if completed is None:
                 raise ModelError("Model stream ended without a ModelCompletedEvent")
             ptl_retried = False
-            stream_retries = 0
+            model_retries = 0
+            total_usage = _add_usage(total_usage, completed.usage)
             await self.observer.on_model_end(session_id, completed)
 
             if completed.finish_reason == "length":
-                if output_retries < opts.output_retries:
-                    output_retries += 1
+                limit = _effective_output_limit(opts, completed)
+                if completed.tool_calls:
+                    if tool_truncation_reminder is None:
+                        tool_truncation_reminder = _render_limit_prompt(
+                            opts.tool_truncation_prompt, limit
+                        )
+                        yield await self._emit(
+                            session_id,
+                            TurnRollbackEvent(reason="tool_call_truncated", attempt=1),
+                        )
+                        continue
                     yield await self._emit(
-                        session_id, TurnRollbackEvent(reason="output_truncated")
+                        session_id,
+                        TurnRollbackEvent(reason="tool_call_truncated", attempt=2),
                     )
-                    continue
-                yield await self._emit(
-                    session_id, TurnRollbackEvent(reason="output_retry_exhausted")
+                    yield await self._emit(
+                        session_id,
+                        ErrorEvent(
+                            message="Tool call exceeded output token limit after retry",
+                            code="tool_call_truncated",
+                        ),
+                    )
+                    yield await self._emit(
+                        session_id, _turn_complete(session_id, last, total_usage)
+                    )
+                    return
+
+                tool_truncation_reminder = None
+                last = completed
+                continue_msg = UserMessage.synthetic(
+                    wrap_tag(
+                        REMINDER_TAG,
+                        _render_limit_prompt(opts.continue_prompt, limit),
+                    )
                 )
+                await self.store.append_messages(session_id, [completed, continue_msg])
                 yield await self._emit(
-                    session_id, _turn_complete(session_id, None, completed.usage)
+                    session_id,
+                    OutputTruncatedEvent(message=completed, max_tokens=limit),
                 )
-                return
-            output_retries = 0
+                continue
+
+            tool_truncation_reminder = None
 
             if any(_is_malformed_call(tc) for tc in completed.tool_calls):
                 if not malformed_retried:
@@ -825,7 +923,7 @@ class AgentRunner:
                     await self.store.append_messages(session_id, reminders)
                     continue
                 yield await self._emit(
-                    session_id, _turn_complete(session_id, completed)
+                    session_id, _turn_complete(session_id, completed, total_usage)
                 )
                 return
 
@@ -836,6 +934,7 @@ class AgentRunner:
                 opts,
                 ctx,
                 assistant_message=completed,
+                total_usage=total_usage,
             ):
                 halted = halted or isinstance(ev, _HALTING)
                 yield ev
@@ -873,7 +972,9 @@ class AgentRunner:
                 code="max_iterations",
             ),
         )
-        yield await self._emit(session_id, _turn_complete(session_id, last))
+        yield await self._emit(
+            session_id, _turn_complete(session_id, last, total_usage)
+        )
 
     # ── Tool execution ──
 
@@ -912,20 +1013,29 @@ class AgentRunner:
         *,
         authorized: bool = False,
         assistant_message: AssistantMessage | None = None,
+        total_usage: Usage | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         """Execute a batch concurrently, persist results in call order, and emit
         RunPausedEvent for suspension or TurnEndEvent when user interaction halts the turn."""
         tool_map = {t.name: t for t in await self._tools(opts)}
         history = tuple(await self._active(session_id))
         queue: asyncio.Queue[RuntimeEvent | None] = asyncio.Queue()
+        sem = (
+            asyncio.Semaphore(opts.max_tool_concurrency)
+            if opts.max_tool_concurrency is not None
+            else None
+        )
 
         async def invoke_call(call: ToolCall) -> CallOutcome:
-            await queue.put(
-                ToolCallStartEvent(
-                    tool_call_id=call.id, tool_name=call.name, arguments=call.arguments
+            async with sem if sem is not None else nullcontext():
+                await queue.put(
+                    ToolCallStartEvent(
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        arguments=call.arguments,
+                    )
                 )
-            )
-            return await self._invoke(session_id, call, tool_map, ctx, queue.put)
+                return await self._invoke(session_id, call, tool_map, ctx, queue.put)
 
         async def run_one(call: ToolCall) -> CallOutcome:
             if not authorized:
@@ -1073,7 +1183,8 @@ class AgentRunner:
         )
         if stopped:
             yield await self._emit(
-                session_id, _turn_complete(session_id, assistant_message)
+                session_id,
+                _turn_complete(session_id, assistant_message, total_usage),
             )
 
     def _tool_ctx(

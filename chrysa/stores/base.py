@@ -4,12 +4,14 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from typing import Any, Self, TypeVar
 
 from chrysa.stores.codec import JsonCodec, PayloadCodec
+from chrysa.stores.lock import InProcessSessionLock, SessionLock
 from chrysa.types.interaction import PendingInteraction
-from chrysa.types.messages import Message, UserMessage
+from chrysa.types.messages import Message, Usage, UserMessage
 from chrysa.types.serde import from_data, to_data
 
 T = TypeVar("T")
@@ -42,6 +44,7 @@ class CompactionRecord:
     message: UserMessage
     id: str = field(default_factory=new_compaction_id)
     created_at: float = field(default_factory=time.time)
+    usage: Usage | None = None
 
 
 @dataclass(frozen=True)
@@ -74,8 +77,17 @@ class BaseSessionStore(ABC):
     provided here and may be overridden for backend-specific optimizations.
     """
 
-    def __init__(self, codec: PayloadCodec | None = None) -> None:
+    def __init__(
+        self,
+        codec: PayloadCodec | None = None,
+        *,
+        session_lock: SessionLock | None = None,
+    ) -> None:
         self.codec: PayloadCodec = codec or JsonCodec()
+        self.session_lock: SessionLock = session_lock or InProcessSessionLock()
+
+    def acquire_session(self, session_id: str) -> AbstractAsyncContextManager[None]:
+        return self.session_lock.acquire(session_id)
 
     async def setup(self) -> None:
         return None
@@ -203,10 +215,11 @@ class BaseSessionStore(ABC):
     async def rewind(self, session_id: str, up_to_seq: int) -> int:
         if up_to_seq < 0:
             raise ValueError("up_to_seq must be >= 0")
-        deleted = await self.delete_messages_after(session_id, up_to_seq)
-        await self.delete_compactions_after(session_id, up_to_seq)
-        await self.clear_pending(session_id)
-        return deleted
+        async with self.acquire_session(session_id):
+            deleted = await self.delete_messages_after(session_id, up_to_seq)
+            await self.delete_compactions_after(session_id, up_to_seq)
+            await self.clear_pending(session_id)
+            return deleted
 
     async def fork(
         self,

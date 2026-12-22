@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -10,18 +11,21 @@ from chrysa.stores import (
     AesCodec,
     BaseKVStore,
     BaseSessionStore,
+    CompactionRecord,
     FileKVStore,
     FileSessionStore,
     InMemoryKVStore,
     InMemorySessionStore,
+    InProcessSessionLock,
     JsonCodec,
     PostgresKVStore,
     PostgresSessionStore,
+    SessionBusyError,
     SqliteKVStore,
     SqliteSessionStore,
 )
 from chrysa.testing import KVStoreContract, SessionStoreContract
-from chrysa.types import UserMessage, text_content
+from chrysa.types import Usage, UserMessage, text_content
 
 _AES_KEY = b"0123456789abcdef"
 
@@ -217,3 +221,76 @@ def test_aes_codec_validation_and_tamper_detection() -> None:
     tampered = encoded[:-1] + bytes([encoded[-1] ^ 0xFF])
     with pytest.raises(ValueError):
         codec.decode(tampered)
+
+
+async def test_inprocess_session_lock_conflict_queue_and_cleanup(
+    tmp_path: Path,
+) -> None:
+    fast_fail = InProcessSessionLock(wait=False)
+    async with fast_fail.acquire("s1"):
+        assert fast_fail.active_count == 1
+        with pytest.raises(SessionBusyError) as exc_info:
+            async with fast_fail.acquire("s1"):
+                pass
+        assert exc_info.value.session_id == "s1"
+        async with fast_fail.acquire("s2"):
+            assert fast_fail.active_count == 2
+    assert fast_fail.active_count == 0
+
+    queuing = InProcessSessionLock(wait=True)
+    order: list[str] = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holder() -> None:
+        async with queuing.acquire("sq"):
+            order.append("holder_in")
+            entered.set()
+            await release.wait()
+            order.append("holder_out")
+
+    async def waiter() -> None:
+        await entered.wait()
+        async with queuing.acquire("sq"):
+            order.append("waiter_in")
+
+    async def cancelled_waiter() -> None:
+        await entered.wait()
+        async with queuing.acquire("sq"):
+            order.append("never")
+
+    t_hold = asyncio.create_task(holder())
+    t_wait = asyncio.create_task(waiter())
+    t_cancel = asyncio.create_task(cancelled_waiter())
+    await entered.wait()
+    await asyncio.sleep(0.01)
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+    release.set()
+    await asyncio.gather(t_hold, t_wait)
+    assert order == ["holder_in", "holder_out", "waiter_in"]
+    assert queuing.active_count == 0
+
+    shared_lock = InProcessSessionLock(wait=False)
+    async with (
+        FileSessionStore(tmp_path / "f", session_lock=shared_lock) as fs,
+        SqliteSessionStore(tmp_path / "s.db", session_lock=shared_lock) as sq,
+    ):
+        await sq.append_messages("s-lock", [UserMessage.from_content("m1")])
+        await sq.save_compaction(
+            "s-lock",
+            CompactionRecord(
+                up_to_seq=1,
+                message=UserMessage.synthetic("<compact>\nsum\n</compact>"),
+                usage=Usage(input_tokens=30, output_tokens=10, total_tokens=40),
+            ),
+        )
+        loaded_cmp = await sq.get_latest_compaction("s-lock")
+        assert loaded_cmp is not None
+        assert loaded_cmp.usage == Usage(
+            input_tokens=30, output_tokens=10, total_tokens=40
+        )
+        async with fs.acquire_session("s-lock"):
+            with pytest.raises(SessionBusyError):
+                await sq.rewind("s-lock", 0)

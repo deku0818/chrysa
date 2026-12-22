@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import threading
+import time
 import types
 from types import SimpleNamespace
 from typing import Annotated, Any
 
+import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
 from pydantic import BaseModel, Field
@@ -241,3 +246,67 @@ def test_tool_preserves_annotated_field_descriptions() -> None:
     props = read_doc.parameters["properties"]
     assert props["file_path"]["description"] == "Path to file"
     assert props["pages"]["description"] == "Page range like 1-3"
+
+
+async def test_sync_tool_runs_in_thread_preserves_contextvars_and_respects_timeout() -> (
+    None
+):
+    req_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "req_var", default="none"
+    )
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    @tool
+    def blocking_work(delay: float) -> str:
+        seen_tids.append(threading.get_ident())
+        time.sleep(delay)
+        return f"ctx={req_var.get()}"
+
+    token = req_var.set("trace-42")
+    try:
+        t0 = time.monotonic()
+        r1, r2 = await asyncio.gather(
+            blocking_work.execute({"delay": 0.06}),
+            blocking_work.execute({"delay": 0.06}),
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        req_var.reset(token)
+
+    assert not r1.is_error and not r2.is_error
+    assert r1.content == (TextBlock("ctx=trace-42"),)
+    assert all(tid != main_tid for tid in seen_tids)
+    assert elapsed < 0.11
+
+    with pytest.raises(ValueError):
+
+        @tool(timeout=0)
+        def bad_zero() -> str:
+            return "no"
+
+    with pytest.raises(ValueError):
+
+        @tool(timeout=-1.5)
+        async def bad_neg() -> str:
+            return "no"
+
+    @tool(timeout=0.05)
+    async def slow_async() -> str:
+        await asyncio.sleep(1.0)
+        return "done"
+
+    timed_out = await slow_async.execute({})
+    assert timed_out.is_error is True
+    assert timed_out.content == (TextBlock("Tool 'slow_async' timed out after 0.05s"),)
+
+    @tool(timeout=5.0)
+    async def inner_timeout_tool() -> str:
+        raise TimeoutError("upstream socket read timed out")
+
+    inner_err = await inner_timeout_tool.execute({})
+    assert inner_err.is_error is True
+    assert "timed out after 5s" not in inner_err.content[0].text  # type: ignore[union-attr]
+    assert "Tool 'inner_timeout_tool' failed: upstream socket read timed out" in (
+        inner_err.content[0].text  # type: ignore[union-attr]
+    )

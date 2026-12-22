@@ -5,6 +5,7 @@ from functools import partial
 from typing import Any, Literal
 
 from any_llm import AnyLLM
+from any_llm.exceptions import UnsupportedParameterError
 
 from chrysa.llm.anyllm import completion, messages, responses
 from chrysa.llm.anyllm._shared import WireMode, translate_exception
@@ -37,26 +38,39 @@ def _create_client(
     client_kwargs: Mapping[str, Any] | None,
 ) -> AnyLLM:
     kwargs = dict(client_kwargs or {})
+    explicit = max_retries is not None or "max_retries" in kwargs
     if max_retries is not None:
         kwargs["max_retries"] = max_retries
-    if not openai_compatible:
-        return AnyLLM.create(
-            provider,
-            api_key=api_key,
+    elif not explicit:
+        kwargs["max_retries"] = 0
+
+    def _make() -> AnyLLM:
+        if not openai_compatible:
+            return AnyLLM.create(
+                provider,
+                api_key=api_key,
+                api_base=api_base,
+                unified_exceptions=True,
+                **kwargs,
+            )
+        if not api_base:
+            raise ValueError("api_base is required when openai_compatible=True")
+        return AnyLLM.create_openai_compatible(
+            name=provider,
             api_base=api_base,
+            api_key=api_key,
+            allow_env_api_key=False,
             unified_exceptions=True,
             **kwargs,
         )
-    if not api_base:
-        raise ValueError("api_base is required when openai_compatible=True")
-    return AnyLLM.create_openai_compatible(
-        name=provider,
-        api_base=api_base,
-        api_key=api_key,
-        allow_env_api_key=False,
-        unified_exceptions=True,
-        **kwargs,
-    )
+
+    try:
+        return _make()
+    except UnsupportedParameterError:
+        if explicit:
+            raise
+        kwargs.pop("max_retries", None)
+        return _make()
 
 
 class AnyLLMClient(BaseModelClient):

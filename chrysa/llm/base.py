@@ -33,15 +33,23 @@ class PromptTooLongError(ModelError):
     pass
 
 
-class RateLimitError(ModelError):
-    pass
-
-
 class AuthenticationError(ModelError):
     pass
 
 
 class TransientModelError(ModelError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.retry_after = retry_after
+
+
+class RateLimitError(TransientModelError):
     pass
 
 

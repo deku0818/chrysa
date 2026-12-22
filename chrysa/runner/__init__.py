@@ -1,5 +1,6 @@
 from chrysa.runner.config import (
-    DEFAULT_RETRY_PROMPT,
+    DEFAULT_CONTINUE_PROMPT,
+    DEFAULT_TOOL_TRUNCATION_PROMPT,
     DrainToken,
     Inbox,
     RunContext,
@@ -9,7 +10,8 @@ from chrysa.runner.config import (
 from chrysa.runner.engine import AgentRunner
 
 __all__ = [
-    "DEFAULT_RETRY_PROMPT",
+    "DEFAULT_CONTINUE_PROMPT",
+    "DEFAULT_TOOL_TRUNCATION_PROMPT",
     "AgentRunner",
     "DrainToken",
     "Inbox",

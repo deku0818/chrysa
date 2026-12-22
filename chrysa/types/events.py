@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import (
@@ -76,6 +76,7 @@ class CompactStartEvent:
 class CompactedEvent:
     up_to_seq: int
     message_id: str
+    usage: Usage | None = None
 
 
 @dataclass(frozen=True)
@@ -102,9 +103,23 @@ class InterjectionEvent:
     messages: tuple[UserMessage, ...]
 
 
+RollbackReason: TypeAlias = Literal[
+    "tool_call_truncated",
+    "malformed_tool_call",
+    "transient_error",
+    "rate_limit",
+]
+
+
+@dataclass(frozen=True)
+class OutputTruncatedEvent:
+    message: AssistantMessage
+    max_tokens: int | None = None
+
+
 @dataclass(frozen=True)
 class TurnRollbackEvent:
-    reason: str
+    reason: RollbackReason
     attempt: int = 0
     delay: float = 0.0
 
@@ -144,6 +159,7 @@ RuntimeEvent: TypeAlias = (
     | InteractionRequestedEvent
     | InteractionResolvedEvent
     | InterjectionEvent
+    | OutputTruncatedEvent
     | TurnRollbackEvent
     | RunPausedEvent
     | TurnEndEvent

@@ -17,6 +17,7 @@ from chrysa.stores._sql import (
     session_schemas,
 )
 from chrysa.stores.codec import PayloadCodec
+from chrysa.stores.lock import SessionLock
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -211,11 +212,13 @@ class PostgresSessionStore(SqlSessionStore):
         min_size: int = 1,
         max_size: int = 10,
         codec: PayloadCodec | None = None,
+        session_lock: SessionLock | None = None,
     ) -> None:
         super().__init__(
             _make_backend(target, min_size=min_size, max_size=max_size),
             POSTGRES_SESSION_SCHEMAS,
             codec=codec,
+            session_lock=session_lock,
         )
 
 
