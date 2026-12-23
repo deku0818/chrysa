@@ -7,13 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from chrysa.stores import (
+from chrysa import (
     AesCodec,
+    AssistantMessage,
     BaseKVStore,
     BaseSessionStore,
     CompactionRecord,
     FileKVStore,
     FileSessionStore,
+    ImageBlock,
     InMemoryKVStore,
     InMemorySessionStore,
     InProcessSessionLock,
@@ -21,11 +23,15 @@ from chrysa.stores import (
     PostgresKVStore,
     PostgresSessionStore,
     SessionBusyError,
+    SessionRecord,
     SqliteKVStore,
     SqliteSessionStore,
+    TextBlock,
+    Usage,
+    UserMessage,
+    text_content,
 )
 from chrysa.testing import KVStoreContract, SessionStoreContract
-from chrysa.types import Usage, UserMessage, text_content
 
 _AES_KEY = b"0123456789abcdef"
 
@@ -82,7 +88,8 @@ async def _truncate_pg(dsn: str) -> None:
         async with conn.cursor() as cur:
             await cur.execute(
                 "TRUNCATE chrysa_pending_interactions, chrysa_compactions, "
-                "chrysa_messages, chrysa_sessions RESTART IDENTITY CASCADE"
+                "chrysa_message_index, chrysa_messages, chrysa_sessions "
+                "RESTART IDENTITY CASCADE"
             )
 
 
@@ -165,11 +172,18 @@ async def test_file_store_human_readable_and_reopen(tmp_path: Path) -> None:
         await store.append_messages("chat-1", [UserMessage.from_content("hello world")])
 
     raw_text = (root / "chat-1" / "messages.jsonl").read_text(encoding="utf-8")
+    idx_text = (root / "chat-1" / "index.jsonl").read_text(encoding="utf-8")
     assert "hello world" in raw_text
+    assert "hello world" in idx_text
 
     async with FileSessionStore(root) as reopened:
         msgs = await reopened.get_messages("chat-1")
         assert [text_content(m.message) for m in msgs] == ["hello world"]
+        (root / "chat-1" / "messages.jsonl").write_text("", encoding="utf-8")
+        turns = await reopened.list_turns("chat-1")
+        assert len(turns) == 1 and turns[0].input_preview == "hello world"
+        hits = await reopened.search("hello")
+        assert len(hits) == 1 and hits[0].seq == 1
 
     async with FileSessionStore(root) as store:
         with pytest.raises(ValueError):
@@ -185,7 +199,13 @@ async def test_encrypted_stores_roundtrip_without_plaintext_at_rest(
     tmp_path: Path, backend: str
 ) -> None:
     codec = AesCodec(_AES_KEY)
-    msg = UserMessage.from_content("top-secret")
+    user_msg = UserMessage(
+        content=(
+            TextBlock("top-secret-input"),
+            ImageBlock(source_type="base64", data="AQID", media_type="image/png"),
+        )
+    )
+    assistant_msg = AssistantMessage.from_content("top-secret-output")
     if backend == "file":
         session: BaseSessionStore = FileSessionStore(tmp_path / "s", codec=codec)
         kv: BaseKVStore = FileKVStore(tmp_path / "kv", codec=codec)
@@ -194,12 +214,71 @@ async def test_encrypted_stores_roundtrip_without_plaintext_at_rest(
         kv = SqliteKVStore(tmp_path / "kv.db", codec=codec)
 
     async with session, kv:
-        await session.append_messages("t-1", [msg])
-        await kv.put(("ns",), "k", {"body": "top-secret"})
-        assert [s.message for s in await session.get_messages("t-1")] == [msg]
-        assert await kv.get(("ns",), "k") == {"body": "top-secret"}
+        await session.upsert_session(
+            SessionRecord(session_id="t-1", title="top-secret-title")
+        )
+        await session.append_messages("t-1", [user_msg, assistant_msg])
+        await kv.put(("ns",), "k", {"body": "top-secret-kv"})
+
+        loaded_session = await session.get_session("t-1")
+        assert loaded_session is not None
+        assert loaded_session.title == "top-secret-title"
+        assert [s.message for s in await session.get_messages("t-1")] == [
+            user_msg,
+            assistant_msg,
+        ]
+        turns = await session.list_turns("t-1")
+        assert len(turns) == 1
+        assert turns[0].input_preview == "top-secret-input"
+        assert turns[0].output_preview == "top-secret-output"
+        assert turns[0].has_image is True
+
+        hits = await session.search("top-secret")
+        assert [(h.scope, h.seq, h.session_title) for h in hits] == [
+            ("title", None, "top-secret-title"),
+            ("output", 2, "top-secret-title"),
+            ("input", 1, "top-secret-title"),
+        ]
+        assert await kv.get(("ns",), "k") == {"body": "top-secret-kv"}
 
     assert _files_containing(tmp_path, b"top-secret") == []
+
+
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+async def test_plaintext_to_encrypted_migration_and_strict_rejection(
+    tmp_path: Path, backend: str
+) -> None:
+    def make_store(codec: JsonCodec | AesCodec) -> BaseSessionStore:
+        if backend == "file":
+            return FileSessionStore(tmp_path / "mig", codec=codec)
+        return SqliteSessionStore(tmp_path / "mig.db", codec=codec)
+
+    async with make_store(JsonCodec()) as plain_store:
+        await plain_store.upsert_session(
+            SessionRecord(session_id="m-1", title="Legacy Plain Title")
+        )
+        await plain_store.append_messages(
+            "m-1",
+            [
+                UserMessage.from_content("legacy plain question"),
+                AssistantMessage.from_content("legacy plain answer"),
+            ],
+        )
+
+    async with make_store(AesCodec(_AES_KEY, allow_plaintext_read=True)) as compat:
+        rec = await compat.get_session("m-1")
+        assert rec is not None and rec.title == "Legacy Plain Title"
+        turns = await compat.list_turns("m-1")
+        assert turns[0].input_preview == "legacy plain question"
+        assert len(await compat.search("legacy plain")) == 3
+
+    async with make_store(AesCodec(_AES_KEY, allow_plaintext_read=False)) as strict:
+        with pytest.raises(ValueError):
+            await strict.get_session("m-1")
+        with pytest.raises(ValueError):
+            await strict.list_turns("m-1")
+        with pytest.raises(ValueError):
+            await strict.search("legacy")
 
 
 def test_aes_codec_validation_and_tamper_detection() -> None:

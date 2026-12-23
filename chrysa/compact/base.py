@@ -4,16 +4,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from chrysa.llm.base import BaseModelClient, ModelRequest
-from chrysa.stores.base import ActiveContext, CompactionRecord
+from chrysa.stores.base import CompactionRecord, ModelContext
 from chrysa.types.messages import Message
-
-
-def active_messages(active: ActiveContext) -> list[Message]:
-    """Assemble the active context messages from the latest compaction and tail."""
-    tail = [s.message for s in active.tail]
-    if active.compaction is None:
-        return tail
-    return [active.compaction.message, *tail]
 
 
 class BaseCompactor(ABC):
@@ -22,7 +14,7 @@ class BaseCompactor(ABC):
     @abstractmethod
     def should_compact(
         self,
-        active: ActiveContext,
+        context: ModelContext,
         *,
         model: BaseModelClient,
         pending: Sequence[Message] = (),
@@ -32,7 +24,7 @@ class BaseCompactor(ABC):
     @abstractmethod
     async def compact(
         self,
-        active: ActiveContext,
+        context: ModelContext,
         *,
         model: BaseModelClient,
         base_request: ModelRequest,

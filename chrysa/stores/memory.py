@@ -35,22 +35,21 @@ class InMemorySessionStore(BaseSessionStore):
         self._compactions: dict[str, list[tuple[str, int, bytes]]] = {}
         self._pending: dict[str, dict[str, bytes]] = {}
 
-    def _decode_message(self, raw: bytes) -> StoredMessage:
-        return decode_record(self.codec, StoredMessage, raw)
-
     async def get_session(self, session_id: str) -> SessionRecord | None:
         raw = self._sessions.get(session_id)
         return decode_record(self.codec, SessionRecord, raw) if raw else None
 
     async def upsert_session(self, record: SessionRecord) -> None:
-        self._sessions[record.session_id] = encode_record(self.codec, record)
+        existing = await self.get_session(record.session_id)
+        normalized = replace(
+            record,
+            created_at=existing.created_at if existing else record.created_at,
+            message_count=len(self._messages.get(record.session_id, [])),
+        )
+        self._sessions[record.session_id] = encode_record(self.codec, normalized)
 
     async def list_sessions(
-        self,
-        *,
-        workspace: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
+        self, *, workspace: str | None = None, limit: int = 50, offset: int = 0
     ) -> list[SessionRecord]:
         items = [
             decode_record(self.codec, SessionRecord, raw)
@@ -111,7 +110,7 @@ class InMemorySessionStore(BaseSessionStore):
         ]
         if reverse:
             rows.reverse()
-        return [self._decode_message(raw) for raw in rows[:limit]]
+        return [decode_record(self.codec, StoredMessage, raw) for raw in rows[:limit]]
 
     async def delete_messages_after(self, session_id: str, seq: int) -> int:
         rows = self._messages.get(session_id, [])
@@ -141,9 +140,11 @@ class InMemorySessionStore(BaseSessionStore):
 
     async def get_latest_compaction(self, session_id: str) -> CompactionRecord | None:
         bucket = self._compactions.get(session_id)
-        if not bucket:
-            return None
-        return decode_record(self.codec, CompactionRecord, bucket[-1][2])
+        return (
+            decode_record(self.codec, CompactionRecord, bucket[-1][2])
+            if bucket
+            else None
+        )
 
     async def list_compactions(self, session_id: str) -> list[CompactionRecord]:
         return [
@@ -169,10 +170,12 @@ class InMemorySessionStore(BaseSessionStore):
         return decode_record(self.codec, PendingInteraction, raw) if raw else None
 
     async def list_pending(self, session_id: str) -> list[PendingInteraction]:
-        return [
+        items = [
             decode_record(self.codec, PendingInteraction, raw)
             for raw in self._pending.get(session_id, {}).values()
         ]
+        items.sort(key=lambda p: (p.created_at, p.interaction_id))
+        return items
 
     async def clear_pending(
         self, session_id: str, interaction_id: str | None = None

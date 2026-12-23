@@ -6,7 +6,7 @@ import os
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from functools import cache
-from typing import Any, TextIO, assert_never
+from typing import Any, Self, TextIO, TypeVar, assert_never
 
 import httpx
 from mcp import ClientSession, StdioServerParameters
@@ -18,69 +18,7 @@ from chrysa.mcp.config import HttpServer, MCPServerConfig, StdioServer
 from chrysa.tools.base import Tool, ToolContext, ToolResult
 from chrysa.types.messages import ContentBlock, ImageBlock, TextBlock
 
-
-@cache
-def _devnull() -> TextIO:
-    return open(os.devnull, "w")
-
-
-def convert_mcp_result(raw: Any) -> ToolResult:
-    blocks: list[ContentBlock] = []
-    for item in getattr(raw, "content", None) or ():
-        itype = getattr(item, "type", "")
-        if itype == "text":
-            text = getattr(item, "text", "")
-            if text:
-                blocks.append(TextBlock(text))
-        elif itype == "image":
-            blocks.append(
-                ImageBlock(
-                    source_type="base64",
-                    data=str(getattr(item, "data", "")),
-                    media_type=str(getattr(item, "mimeType", "image/png")),
-                )
-            )
-        elif itype == "resource":
-            res = getattr(item, "resource", None)
-            if res is not None:
-                text = getattr(res, "text", None)
-                if text is not None:
-                    blocks.append(TextBlock(str(text)))
-                elif getattr(res, "uri", None):
-                    blocks.append(TextBlock(f"[resource: {res.uri}]"))
-        else:
-            blocks.append(TextBlock(str(item)))
-
-    structured = getattr(raw, "structuredContent", None)
-    if not blocks and structured is not None:
-        blocks.append(TextBlock(json.dumps(structured, ensure_ascii=False)))
-
-    return ToolResult(
-        content=tuple(blocks),
-        is_error=bool(getattr(raw, "isError", False)),
-    )
-
-
-def convert_mcp_tool(
-    mcp_tool: Any,
-    invoker: Callable[[str, dict[str, Any], ToolContext], Awaitable[ToolResult]],
-) -> Tool:
-    name = str(mcp_tool.name)
-    schema = getattr(mcp_tool, "inputSchema", None) or {
-        "type": "object",
-        "properties": {},
-    }
-
-    async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await invoker(name, args, ctx)
-
-    return Tool(
-        name=name,
-        description=str(getattr(mcp_tool, "description", "") or ""),
-        parameters=dict(schema),
-        handler=_handler,
-        validate_args=False,
-    )
+T = TypeVar("T")
 
 
 class MCPSession:
@@ -115,35 +53,13 @@ class MCPSession:
             if self.connected and self._session is not None:
                 return self._session
             if self._owner_task is not None and self._owner_task.done():
-                self._session = None
-                self._owner_task = None
-                self._close_event = None
+                self._clear_state()
 
-            loop = asyncio.get_running_loop()
-            ready: asyncio.Future[ClientSession] = loop.create_future()
+            ready: asyncio.Future[ClientSession] = (
+                asyncio.get_running_loop().create_future()
+            )
             close_event = asyncio.Event()
-
-            async def _lifecycle() -> None:
-                async with AsyncExitStack() as stack:
-                    try:
-                        read_stream, write_stream = await asyncio.wait_for(
-                            self._open_transport(stack), timeout=self.config.timeout
-                        )
-                        session = await stack.enter_async_context(
-                            ClientSession(read_stream, write_stream)
-                        )
-                        await asyncio.wait_for(
-                            session.initialize(), timeout=self.config.timeout
-                        )
-                    except BaseException as exc:
-                        if not ready.done():
-                            ready.set_exception(exc)
-                        return
-                    if not ready.done():
-                        ready.set_result(session)
-                    await close_event.wait()
-
-            owner = asyncio.create_task(_lifecycle())
+            owner = asyncio.create_task(self._run_lifecycle(ready, close_event))
             try:
                 session = await ready
             except BaseException:
@@ -155,6 +71,60 @@ class MCPSession:
             self._owner_task = owner
             self._close_event = close_event
             return session
+
+    async def list_raw_tools(self) -> list[Any]:
+        session = await self.connect()
+        return list((await self._wait(session.list_tools())).tools)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        session = await self.connect()
+        return convert_mcp_result(await self._wait(session.call_tool(name, arguments)))
+
+    async def aclose(self) -> None:
+        async with self._lock:
+            owner = self._owner_task
+            close_event = self._close_event
+            self._clear_state()
+            if close_event is not None:
+                close_event.set()
+            if owner is not None:
+                await asyncio.gather(owner, return_exceptions=True)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def _wait(self, coro: Awaitable[T]) -> T:
+        return await asyncio.wait_for(coro, timeout=self.config.timeout)
+
+    def _clear_state(self) -> None:
+        self._session = None
+        self._owner_task = None
+        self._close_event = None
+
+    async def _run_lifecycle(
+        self,
+        ready: asyncio.Future[ClientSession],
+        close_event: asyncio.Event,
+    ) -> None:
+        async with AsyncExitStack() as stack:
+            try:
+                read_stream, write_stream = await self._wait(
+                    self._open_transport(stack)
+                )
+                session = await stack.enter_async_context(
+                    ClientSession(read_stream, write_stream)
+                )
+                await self._wait(session.initialize())
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                return
+            if not ready.done():
+                ready.set_result(session)
+            await close_event.wait()
 
     async def _open_transport(self, stack: AsyncExitStack) -> tuple[Any, Any]:
         cfg = self.config
@@ -182,33 +152,75 @@ class MCPSession:
                         timeout=httpx.Timeout(cfg.timeout),
                     )
                 )
-                read_s, write_s, _ = await stack.enter_async_context(
+                read_stream, write_stream, _ = await stack.enter_async_context(
                     streamable_http_client(cfg.url, http_client=http_client)
                 )
-                return read_s, write_s
+                return read_stream, write_stream
             case _:
                 assert_never(cfg)
 
-    async def list_raw_tools(self) -> list[Any]:
-        session = await self.connect()
-        resp = await asyncio.wait_for(session.list_tools(), timeout=self.config.timeout)
-        return list(resp.tools)
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
-        session = await self.connect()
-        raw = await asyncio.wait_for(
-            session.call_tool(name, arguments), timeout=self.config.timeout
+def convert_mcp_tool(
+    mcp_tool: Any,
+    invoker: Callable[[str, dict[str, Any], ToolContext], Awaitable[ToolResult]],
+) -> Tool:
+    name = str(mcp_tool.name)
+    schema = getattr(mcp_tool, "inputSchema", None) or {
+        "type": "object",
+        "properties": {},
+    }
+
+    async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return await invoker(name, args, ctx)
+
+    return Tool(
+        name=name,
+        description=str(getattr(mcp_tool, "description", "") or ""),
+        parameters=dict(schema),
+        handler=_handler,
+        validate_args=False,
+    )
+
+
+def convert_mcp_result(raw: Any) -> ToolResult:
+    blocks = [
+        block
+        for item in (getattr(raw, "content", None) or ())
+        if (block := _convert_mcp_item(item)) is not None
+    ]
+    structured = getattr(raw, "structuredContent", None)
+    if not blocks and structured is not None:
+        blocks.append(TextBlock(json.dumps(structured, ensure_ascii=False)))
+
+    return ToolResult(
+        content=tuple(blocks),
+        is_error=bool(getattr(raw, "isError", False)),
+    )
+
+
+def _convert_mcp_item(item: Any) -> ContentBlock | None:
+    item_type = getattr(item, "type", "")
+    if item_type == "text":
+        text = getattr(item, "text", "")
+        return TextBlock(text) if text else None
+    if item_type == "image":
+        return ImageBlock(
+            source_type="base64",
+            data=str(getattr(item, "data", "")),
+            media_type=str(getattr(item, "mimeType", "image/png")),
         )
-        return convert_mcp_result(raw)
+    if item_type == "resource":
+        resource = getattr(item, "resource", None)
+        if resource is None:
+            return None
+        text = getattr(resource, "text", None)
+        if text is not None:
+            return TextBlock(str(text))
+        uri = getattr(resource, "uri", None)
+        return TextBlock(f"[resource: {uri}]") if uri else None
+    return TextBlock(str(item))
 
-    async def aclose(self) -> None:
-        async with self._lock:
-            owner = self._owner_task
-            close_event = self._close_event
-            self._session = None
-            self._owner_task = None
-            self._close_event = None
-            if close_event is not None:
-                close_event.set()
-            if owner is not None:
-                await asyncio.gather(owner, return_exceptions=True)
+
+@cache
+def _devnull() -> TextIO:
+    return open(os.devnull, "w")

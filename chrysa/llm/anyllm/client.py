@@ -20,6 +20,100 @@ from chrysa.llm.base import (
 
 ApiMode = Literal["completion", "responses", "messages"]
 
+
+class AnyLLMClient(BaseModelClient):
+    """Built-in BaseModelClient backed by any-llm-sdk.
+
+    All any-llm types stay strictly internal to this package; callers only see
+    Chrysa's immutable Messages and ModelStreamEvents.
+    """
+
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        *,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        api_mode: ApiMode = "completion",
+        openai_compatible: bool = False,
+        context_window: int | None = None,
+        max_retries: int | None = None,
+        origin: tuple[str, ...] | None = None,
+        reasoning_field: ReasoningField | None = None,
+        require_reasoning_content: bool = False,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
+        cache_control: Mapping[str, Any] | None = None,
+        builtin_tools: Sequence[Mapping[str, Any]] = (),
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        provider_options: Mapping[str, Any] | None = None,
+        client: AnyLLM | None = None,
+        client_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self._configure_base(
+            context_window=context_window,
+            options=make_model_options(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                cache_control=cache_control,
+                builtin_tools=builtin_tools,
+                extra_body=extra_body,
+                extra_headers=extra_headers,
+                provider_options=provider_options,
+            ),
+        )
+        self.provider = provider
+        self.model = model
+        self.api_mode: ApiMode = api_mode
+        self._mode = _MODES[api_mode]
+        dialect = CompletionDialect(
+            reasoning_field=_resolve_reasoning_field(
+                provider, openai_compatible, reasoning_field
+            ),
+            require_reasoning_content=require_reasoning_content,
+        )
+        self._encode = (
+            partial(completion.encode, dialect=dialect)
+            if api_mode == "completion"
+            else self._mode.encode
+        )
+        normalized_base = (api_base or "").rstrip("/")
+        self._origin = (
+            origin
+            if origin is not None
+            else (provider, normalized_base, api_mode, model)
+        )
+        self._client = client or _create_client(
+            provider,
+            api_key=api_key,
+            api_base=api_base,
+            openai_compatible=openai_compatible,
+            max_retries=max_retries,
+            client_kwargs=client_kwargs,
+        )
+
+    @property
+    def origin(self) -> tuple[str, ...]:
+        return self._origin
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        resolved = self.resolve_request(request)
+        prepared = self.prepare_messages(resolved.messages)
+        kwargs = self._encode(self.model, resolved, prepared)
+        try:
+            raw_stream = await self._mode.send(self._client, kwargs)
+            async for event in self._mode.decode(raw_stream, self._origin):
+                yield event
+        except ModelError:
+            raise
+        except Exception as exc:
+            raise translate_exception(exc) from exc
+
+
 _REASONING_CONTENT_PROVIDERS = frozenset({"moonshot", "dashscope"})
 
 _MODES: Mapping[ApiMode, WireMode] = {
@@ -27,6 +121,18 @@ _MODES: Mapping[ApiMode, WireMode] = {
     "responses": responses.MODE,
     "messages": messages.MODE,
 }
+
+
+def _resolve_reasoning_field(
+    provider: str,
+    openai_compatible: bool,
+    explicit: ReasoningField | None,
+) -> ReasoningField:
+    if explicit is not None:
+        return explicit
+    if openai_compatible or provider in _REASONING_CONTENT_PROVIDERS:
+        return "reasoning_content"
+    return "reasoning"
 
 
 def _create_client(
@@ -72,111 +178,3 @@ def _create_client(
             raise
         kwargs.pop("max_retries", None)
         return _make()
-
-
-class AnyLLMClient(BaseModelClient):
-    """Built-in BaseModelClient backed by any-llm-sdk.
-
-    All any-llm types stay strictly internal to this package; callers only see
-    Chrysa's immutable Messages and ModelStreamEvents.
-    """
-
-    def __init__(
-        self,
-        provider: str,
-        model: str,
-        *,
-        api_key: str | None = None,
-        api_base: str | None = None,
-        api_mode: ApiMode = "completion",
-        openai_compatible: bool = False,
-        context_window: int | None = None,
-        max_retries: int | None = None,
-        origin: tuple[str, ...] | None = None,
-        reasoning_field: ReasoningField | None = None,
-        require_reasoning_content: bool = False,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        reasoning_effort: str | None = None,
-        cache_control: Mapping[str, Any] | None = None,
-        builtin_tools: Sequence[Mapping[str, Any]] = (),
-        extra_body: Mapping[str, Any] | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-        provider_options: Mapping[str, Any] | None = None,
-        client: AnyLLM | None = None,
-        client_kwargs: dict[str, Any] | None = None,
-    ) -> None:
-        if context_window is not None and context_window <= 0:
-            raise ValueError("context_window must be > 0")
-        self.provider = provider
-        self.model = model
-        self.api_mode: ApiMode = api_mode
-        self._context_window = context_window
-        self._options = make_model_options(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            reasoning_effort=reasoning_effort,
-            cache_control=cache_control,
-            builtin_tools=builtin_tools,
-            extra_body=extra_body,
-            extra_headers=extra_headers,
-            provider_options=provider_options,
-        )
-        self._mode = _MODES[api_mode]
-        resolved_reasoning_field: ReasoningField = (
-            reasoning_field
-            if reasoning_field is not None
-            else (
-                "reasoning_content"
-                if openai_compatible or provider in _REASONING_CONTENT_PROVIDERS
-                else "reasoning"
-            )
-        )
-        dialect = CompletionDialect(
-            reasoning_field=resolved_reasoning_field,
-            require_reasoning_content=require_reasoning_content,
-        )
-        self._encode = (
-            partial(completion.encode, dialect=dialect)
-            if api_mode == "completion"
-            else self._mode.encode
-        )
-        normalized_base = (api_base or "").rstrip("/")
-        self._origin = (
-            origin
-            if origin is not None
-            else (provider, normalized_base, api_mode, model)
-        )
-        self._client = (
-            client
-            if client is not None
-            else _create_client(
-                provider,
-                api_key=api_key,
-                api_base=api_base,
-                openai_compatible=openai_compatible,
-                max_retries=max_retries,
-                client_kwargs=client_kwargs,
-            )
-        )
-
-    @property
-    def origin(self) -> tuple[str, ...]:
-        return self._origin
-
-    @property
-    def context_window(self) -> int | None:
-        return self._context_window
-
-    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        resolved = self.resolve_request(request)
-        prepared = self.prepare_messages(resolved.messages)
-        kwargs = self._encode(self.model, resolved, prepared)
-        try:
-            raw_stream = await self._mode.send(self._client, kwargs)
-            async for event in self._mode.decode(raw_stream, self._origin):
-                yield event
-        except ModelError:
-            raise
-        except Exception as exc:
-            raise translate_exception(exc) from exc

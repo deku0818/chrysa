@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 
-from chrysa.compact.base import BaseCompactor, active_messages
+from chrysa.compact.base import BaseCompactor
 from chrysa.llm.base import BaseModelClient, ModelRequest, PromptTooLongError
-from chrysa.stores.base import ActiveContext, CompactionRecord
+from chrysa.stores.base import CompactionRecord, ModelContext
 from chrysa.types.messages import (
     AssistantMessage,
     ContentBlock,
@@ -14,6 +14,7 @@ from chrysa.types.messages import (
     Message,
     TextBlock,
     UserMessage,
+    has_media,
     text_content,
 )
 from chrysa.types.sizing import context_window_tokens
@@ -36,59 +37,147 @@ DEFAULT_COMPACT_PROMPT = (
 )
 
 
-def _has_media(messages: Sequence[Message]) -> bool:
+class Compactor(BaseCompactor):
+    """Compacts all active conversation history into a single summary carrier
+    by reusing the main loop's exact model and request prefix.
+
+    Trigger threshold is configured as a fraction of ``model.context_window``.
+    If compaction itself hits PromptTooLongError, it degrades in two stages:
+    1. Strip image/document blocks to placeholders (once).
+    2. Drop head API rounds by ``drop_ratio`` up to ``overflow_retries`` times.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: float = 0.8,
+        overflow_retries: int = 3,
+        drop_ratio: float = 0.25,
+        compact_prompt: str = DEFAULT_COMPACT_PROMPT,
+    ) -> None:
+        if not 0 < threshold <= 1.0:
+            raise ValueError("threshold must be in (0, 1.0]")
+        if overflow_retries < 0:
+            raise ValueError("overflow_retries must be >= 0")
+        if not 0 < drop_ratio < 1.0:
+            raise ValueError("drop_ratio must be in (0, 1.0)")
+        self.threshold = threshold
+        self.overflow_retries = overflow_retries
+        self.drop_ratio = drop_ratio
+        self.compact_prompt = compact_prompt
+
+    def should_compact(
+        self,
+        context: ModelContext,
+        *,
+        model: BaseModelClient,
+        pending: Sequence[Message] = (),
+        force: bool = False,
+    ) -> bool:
+        if not context.tail:
+            return False
+        if force:
+            return True
+        return context_window_tokens(
+            [*context.messages, *pending]
+        ) >= self._token_limit(model)
+
+    async def compact(
+        self,
+        context: ModelContext,
+        *,
+        model: BaseModelClient,
+        base_request: ModelRequest,
+        force: bool = False,
+    ) -> CompactionRecord | None:
+        if not context.tail:
+            return None
+
+        work = list(context.messages)
+        prompt_msg = UserMessage.from_content(self.compact_prompt)
+        media_stripped = False
+
+        for attempt in range(self.overflow_retries + 1):
+            try:
+                reply = await model.complete(
+                    replace(base_request, messages=(*work, prompt_msg))
+                )
+                break
+            except PromptTooLongError:
+                if attempt == self.overflow_retries:
+                    raise
+                if not media_stripped and _messages_have_media(work):
+                    work = _strip_media(work)
+                    media_stripped = True
+                    continue
+                if (trimmed := _drop_head_rounds(work, self.drop_ratio)) is None:
+                    raise
+                work = trimmed
+
+        compact_text = text_content(reply).strip()
+        if reply.tool_calls or not compact_text:
+            raise ValueError(
+                "Compaction model returned empty text or unexpected tool_calls"
+            )
+        return CompactionRecord(
+            up_to_seq=context.tail[-1].seq,
+            message=UserMessage.synthetic(wrap_tag(COMPACT_TAG, compact_text)),
+            usage=reply.usage,
+        )
+
+    def _token_limit(self, model: BaseModelClient) -> int:
+        if model.context_window is None or model.context_window <= 0:
+            raise ValueError("model.context_window must be set to use Compactor")
+        return max(1, int(model.context_window * self.threshold))
+
+
+def _messages_have_media(messages: Sequence[Message]) -> bool:
     return any(
-        isinstance(b, (ImageBlock, DocumentBlock))
+        has_media(m.wire_content if isinstance(m, UserMessage) else m.content)
         for m in messages
-        for b in (m.wire_content if isinstance(m, UserMessage) else m.content)
     )
 
 
-def _media_placeholder(block: ContentBlock) -> ContentBlock:
-    match block:
-        case ImageBlock():
-            return TextBlock("[image]")
-        case DocumentBlock():
-            return TextBlock("[document]")
-        case _:
-            return block
+def _strip_blocks(blocks: Sequence[ContentBlock]) -> tuple[ContentBlock, ...]:
+    return tuple(
+        TextBlock("[image]")
+        if isinstance(b, ImageBlock)
+        else TextBlock("[document]")
+        if isinstance(b, DocumentBlock)
+        else b
+        for b in blocks
+    )
 
 
 def _strip_media(messages: Sequence[Message]) -> list[Message]:
-    out: list[Message] = []
-    for msg in messages:
-        if isinstance(msg, UserMessage):
-            out.append(
-                replace(
-                    msg,
-                    content=tuple(_media_placeholder(b) for b in msg.content),
-                    injected=tuple(_media_placeholder(b) for b in msg.injected),
-                )
-            )
-        else:
-            out.append(
-                replace(msg, content=tuple(_media_placeholder(b) for b in msg.content))
-            )
-    return out
+    return [
+        replace(
+            msg,
+            content=_strip_blocks(msg.content),
+            injected=_strip_blocks(msg.injected),
+        )
+        if isinstance(msg, UserMessage)
+        else replace(msg, content=_strip_blocks(msg.content))
+        for msg in messages
+    ]
 
 
 def _split_into_rounds(messages: Sequence[Message]) -> list[list[Message]]:
     rounds: list[list[Message]] = []
     cur: list[Message] = []
     seen_assistant = False
-    for m in messages:
+    for msg in messages:
         starts_new = bool(cur) and (
-            isinstance(m, UserMessage)
-            or (isinstance(m, AssistantMessage) and seen_assistant)
+            isinstance(msg, UserMessage)
+            or (isinstance(msg, AssistantMessage) and seen_assistant)
         )
         if starts_new:
             rounds.append(cur)
-            cur = [m]
-            seen_assistant = isinstance(m, AssistantMessage)
+            cur = [msg]
+            seen_assistant = isinstance(msg, AssistantMessage)
         else:
-            cur.append(m)
-            if isinstance(m, AssistantMessage):
-                seen_assistant = True
+            cur.append(msg)
+            seen_assistant = seen_assistant or isinstance(msg, AssistantMessage)
     if cur:
         rounds.append(cur)
     return rounds
@@ -101,100 +190,7 @@ def _drop_head_rounds(
     if len(rounds) <= 1:
         return None
     drop_n = min(max(1, int(len(rounds) * drop_ratio)), len(rounds) - 1)
-    remaining = [m for grp in rounds[drop_n:] for m in grp]
+    remaining = [msg for grp in rounds[drop_n:] for msg in grp]
     if remaining and not isinstance(remaining[0], UserMessage):
         remaining = [UserMessage.synthetic("[earlier history omitted]"), *remaining]
     return remaining
-
-
-class Compactor(BaseCompactor):
-    """Compacts all active conversation history into a single summary carrier
-    by reusing the main loop's exact model and request prefix.
-
-    Trigger threshold is configured as a fraction of ``model.context_window``.
-    If compaction itself hits PromptTooLongError, it degrades in two stages:
-    1. Strip image/document blocks to placeholders (once).
-    2. Drop head API rounds by ``drop_ratio`` up to ``ptl_retries`` times.
-    """
-
-    def __init__(
-        self,
-        *,
-        threshold: float = 0.8,
-        ptl_retries: int = 3,
-        drop_ratio: float = 0.25,
-        compact_prompt: str = DEFAULT_COMPACT_PROMPT,
-    ) -> None:
-        if not 0 < threshold <= 1.0:
-            raise ValueError("threshold must be in (0, 1.0]")
-        if not 0 < drop_ratio < 1.0:
-            raise ValueError("drop_ratio must be in (0, 1.0)")
-        self.threshold = threshold
-        self.ptl_retries = ptl_retries
-        self.drop_ratio = drop_ratio
-        self.compact_prompt = compact_prompt
-
-    def _token_limit(self, model: BaseModelClient) -> int:
-        if model.context_window is None or model.context_window <= 0:
-            raise ValueError("model.context_window must be set to use Compactor")
-        return max(1, int(model.context_window * self.threshold))
-
-    def should_compact(
-        self,
-        active: ActiveContext,
-        *,
-        model: BaseModelClient,
-        pending: Sequence[Message] = (),
-        force: bool = False,
-    ) -> bool:
-        if not active.tail:
-            return False
-        if force:
-            return True
-        return context_window_tokens(
-            [*active_messages(active), *pending]
-        ) >= self._token_limit(model)
-
-    async def compact(
-        self,
-        active: ActiveContext,
-        *,
-        model: BaseModelClient,
-        base_request: ModelRequest,
-        force: bool = False,
-    ) -> CompactionRecord | None:
-        if not active.tail:
-            return None
-
-        work = active_messages(active)
-        prompt_msg = UserMessage.from_content(self.compact_prompt)
-        media_stripped = False
-
-        for attempt in range(self.ptl_retries + 1):
-            try:
-                reply = await model.complete(
-                    replace(base_request, messages=(*work, prompt_msg))
-                )
-                break
-            except PromptTooLongError:
-                if attempt == self.ptl_retries:
-                    raise
-                if not media_stripped and _has_media(work):
-                    work = _strip_media(work)
-                    media_stripped = True
-                    continue
-                trimmed = _drop_head_rounds(work, self.drop_ratio)
-                if trimmed is None:
-                    raise
-                work = trimmed
-
-        compact_text = text_content(reply).strip()
-        if reply.tool_calls or not compact_text:
-            raise ValueError(
-                "Compaction model returned empty text or unexpected tool_calls"
-            )
-        return CompactionRecord(
-            up_to_seq=active.tail[-1].seq,
-            message=UserMessage.synthetic(wrap_tag(COMPACT_TAG, compact_text)),
-            usage=reply.usage,
-        )

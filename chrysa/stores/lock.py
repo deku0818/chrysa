@@ -20,12 +20,6 @@ class SessionLock(Protocol):
     def acquire(self, session_id: str) -> AbstractAsyncContextManager[None]: ...
 
 
-@dataclass
-class _LockEntry:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    refs: int = 0
-
-
 class InProcessSessionLock:
     """Process-local per-session mutex with automatic idle entry cleanup."""
 
@@ -57,3 +51,9 @@ class InProcessSessionLock:
             entry.refs -= 1
             if entry.refs == 0 and self._entries.get(session_id) is entry:
                 del self._entries[session_id]
+
+
+@dataclass
+class _LockEntry:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    refs: int = 0

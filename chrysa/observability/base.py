@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Protocol, runtime_checkable
 
 from chrysa.llm.base import ModelRequest
 from chrysa.types.events import RuntimeEvent
@@ -52,34 +52,34 @@ class NullObserver:
 
 class CompositeObserver:
     def __init__(self, observers: Sequence[RunObserver] = ()) -> None:
-        self._observers = list(observers)
-
-    async def _fanout(self, method: str, *args: Any) -> None:
-        for obs in self._observers:
-            try:
-                await getattr(obs, method)(*args)
-            except Exception:
-                continue
+        self._observers: tuple[RunObserver, ...] = tuple(observers)
 
     async def on_event(self, session_id: str, event: RuntimeEvent) -> None:
-        await self._fanout("on_event", session_id, event)
+        await self._notify(lambda obs: obs.on_event(session_id, event))
 
     async def on_model_start(self, session_id: str, request: ModelRequest) -> None:
-        await self._fanout("on_model_start", session_id, request)
+        await self._notify(lambda obs: obs.on_model_start(session_id, request))
 
     async def on_model_end(self, session_id: str, message: AssistantMessage) -> None:
-        await self._fanout("on_model_end", session_id, message)
+        await self._notify(lambda obs: obs.on_model_end(session_id, message))
 
     async def on_tool_start(self, session_id: str, call: ToolCall) -> None:
-        await self._fanout("on_tool_start", session_id, call)
+        await self._notify(lambda obs: obs.on_tool_start(session_id, call))
 
     async def on_tool_end(
         self, session_id: str, call: ToolCall, result: ToolResultMessage
     ) -> None:
-        await self._fanout("on_tool_end", session_id, call, result)
+        await self._notify(lambda obs: obs.on_tool_end(session_id, call, result))
 
     async def on_error(self, session_id: str, error: Exception) -> None:
-        await self._fanout("on_error", session_id, error)
+        await self._notify(lambda obs: obs.on_error(session_id, error))
+
+    async def _notify(self, call: Callable[[RunObserver], Awaitable[None]]) -> None:
+        for observer in self._observers:
+            try:
+                await call(observer)
+            except Exception:
+                continue
 
 
 class LoggingObserver(NullObserver):

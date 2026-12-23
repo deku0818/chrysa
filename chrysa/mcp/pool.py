@@ -14,22 +14,6 @@ from chrysa.mcp.config import MCPServerConfig
 from chrysa.tools.base import Tool, ToolContext, ToolResult
 
 
-def _is_connection_lost(exc: Exception) -> bool:
-    if isinstance(exc, McpError):
-        return exc.error.code == CONNECTION_CLOSED
-    return isinstance(
-        exc,
-        (
-            EOFError,
-            BrokenPipeError,
-            ConnectionError,
-            anyio.ClosedResourceError,
-            anyio.BrokenResourceError,
-            anyio.EndOfStream,
-        ),
-    )
-
-
 class MCPPool:
     """Built-in ToolProvider managing one or more official MCP servers.
 
@@ -55,54 +39,6 @@ class MCPPool:
     def add_server(self, config: MCPServerConfig) -> None:
         if config.enabled:
             self._configs[config.name] = config
-
-    @asynccontextmanager
-    async def _session(self, config: MCPServerConfig) -> AsyncIterator[MCPSession]:
-        if config.persistent:
-            session = self._sessions.get(config.name)
-            if session is None:
-                session = self._sessions[config.name] = MCPSession(
-                    config, errlog=self._errlog
-                )
-            yield session
-            return
-        session = MCPSession(config, errlog=self._errlog)
-        try:
-            yield session
-        finally:
-            await session.aclose()
-
-    def _inject_tool_args(
-        self,
-        server_name: str,
-        tool_name: str,
-        args: dict[str, Any],
-        ctx: ToolContext,
-    ) -> dict[str, Any]:
-        namespaced = f"mcp__{server_name}__{tool_name}"
-        injected = {
-            param: ctx.tool_args[param]
-            for param, tools in self._tool_arg_mappings.items()
-            if (tool_name in tools or namespaced in tools) and param in ctx.tool_args
-        }
-        return {**args, **injected}
-
-    async def _invoke(
-        self,
-        config: MCPServerConfig,
-        tool_name: str,
-        args: dict[str, Any],
-        ctx: ToolContext,
-    ) -> ToolResult:
-        effective_args = self._inject_tool_args(config.name, tool_name, args, ctx)
-        async with self._session(config) as session:
-            try:
-                return await session.call_tool(tool_name, effective_args)
-            except Exception as exc:
-                if not config.persistent or not _is_connection_lost(exc):
-                    raise
-                await session.aclose()
-                return await session.call_tool(tool_name, effective_args)
 
     async def load_server(self, config: MCPServerConfig) -> list[Tool]:
         async with self._session(config) as session:
@@ -130,14 +66,72 @@ class MCPPool:
         ]
 
     async def probe(self, config: MCPServerConfig) -> list[str]:
-        session = MCPSession(config, errlog=self._errlog)
-        try:
+        async with MCPSession(config, errlog=self._errlog) as session:
             return [str(t.name) for t in await session.list_raw_tools()]
-        finally:
-            await session.aclose()
 
     async def aclose(self) -> None:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
             await session.aclose()
+
+    @asynccontextmanager
+    async def _session(self, config: MCPServerConfig) -> AsyncIterator[MCPSession]:
+        if config.persistent:
+            session = self._sessions.get(config.name)
+            if session is None:
+                session = self._sessions[config.name] = MCPSession(
+                    config, errlog=self._errlog
+                )
+            yield session
+            return
+        async with MCPSession(config, errlog=self._errlog) as session:
+            yield session
+
+    async def _invoke(
+        self,
+        config: MCPServerConfig,
+        tool_name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+    ) -> ToolResult:
+        effective_args = self._inject_tool_args(config.name, tool_name, args, ctx)
+        async with self._session(config) as session:
+            try:
+                return await session.call_tool(tool_name, effective_args)
+            except Exception as exc:
+                if not config.persistent or not _is_connection_lost(exc):
+                    raise
+                await session.aclose()
+                return await session.call_tool(tool_name, effective_args)
+
+    def _inject_tool_args(
+        self,
+        server_name: str,
+        tool_name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+    ) -> dict[str, Any]:
+        namespaced = f"mcp__{server_name}__{tool_name}"
+        injected = {
+            param: ctx.tool_args[param]
+            for param, tools in self._tool_arg_mappings.items()
+            if (tool_name in tools or namespaced in tools) and param in ctx.tool_args
+        }
+        return {**args, **injected}
+
+
+def _is_connection_lost(exc: Exception) -> bool:
+    if isinstance(exc, McpError):
+        return exc.error.code == CONNECTION_CLOSED
+    return isinstance(
+        exc,
+        (
+            EOFError,
+            BrokenPipeError,
+            ConnectionError,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+            anyio.EndOfStream,
+        ),
+    )

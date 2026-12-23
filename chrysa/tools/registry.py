@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import types
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TypeAlias
 
 from chrysa.tools.base import Tool, ToolProvider
@@ -15,15 +15,6 @@ ProviderSource: TypeAlias = (
 )
 
 
-def _intersect(
-    base: frozenset[str] | None, incoming: Iterable[str] | None
-) -> frozenset[str] | None:
-    if incoming is None:
-        return base
-    items = frozenset(incoming)
-    return items if base is None else (base & items)
-
-
 class ToolRegistry:
     """Registry supporting static tools, Python modules, async callables, and ToolProviders."""
 
@@ -31,19 +22,18 @@ class ToolRegistry:
         self,
         tools: Sequence[Tool] = (),
         *,
-        enabled: Sequence[str] | None = None,
-        disabled: Sequence[str] | None = None,
+        providers: Mapping[str, ProviderSource] | None = None,
+        enabled: Iterable[str] | None = None,
+        disabled: Iterable[str] | None = None,
     ) -> None:
-        self._static: dict[str, Tool] = {}
-        self._providers: dict[str, ProviderSource] = {}
+        self._static: dict[str, Tool] = {t.name: t for t in tools}
+        self._providers: dict[str, ProviderSource] = dict(providers or {})
         self._enabled: frozenset[str] | None = (
             frozenset(enabled) if enabled is not None else None
         )
         self._disabled: frozenset[str] = (
             frozenset(disabled) if disabled is not None else frozenset()
         )
-        if tools:
-            self.register_tools(tools)
 
     def register_tool(self, tool: Tool) -> None:
         self._static[tool.name] = tool
@@ -68,12 +58,12 @@ class ToolRegistry:
         disabled: Sequence[str] | None = None,
     ) -> ToolRegistry:
         """Derive a filtered registry view sharing registered tools and providers."""
-        view = ToolRegistry()
-        view._static = dict(self._static)
-        view._providers = dict(self._providers)
-        view._enabled = _intersect(self._enabled, enabled)
-        view._disabled = self._disabled | frozenset(disabled or ())
-        return view
+        return ToolRegistry(
+            tuple(self._static.values()),
+            providers=self._providers,
+            enabled=_intersect(self._enabled, enabled),
+            disabled=self._disabled | frozenset(disabled or ()),
+        )
 
     async def get_tools(
         self,
@@ -93,9 +83,8 @@ class ToolRegistry:
                 return_exceptions=True,
             )
             for res in results:
-                if isinstance(res, BaseException):
-                    continue
-                collected.extend(res)
+                if not isinstance(res, BaseException):
+                    collected.extend(res)
 
         seen: set[str] = set()
         unique: list[Tool] = []
@@ -107,6 +96,15 @@ class ToolRegistry:
             seen.add(t.name)
             unique.append(t)
         return unique
+
+
+def _intersect(
+    base: frozenset[str] | None, incoming: Iterable[str] | None
+) -> frozenset[str] | None:
+    if incoming is None:
+        return base
+    items = frozenset(incoming)
+    return items if base is None else (base & items)
 
 
 async def _load_source(
@@ -122,11 +120,8 @@ async def _load_source(
 
 
 def _collect_from_module(module: types.ModuleType) -> list[Tool]:
-    found: list[Tool] = []
-    for attr in dir(module):
-        if attr.startswith("_"):
-            continue
-        obj = getattr(module, attr)
-        if isinstance(obj, Tool):
-            found.append(obj)
-    return found
+    return [
+        obj
+        for attr in dir(module)
+        if not attr.startswith("_") and isinstance((obj := getattr(module, attr)), Tool)
+    ]

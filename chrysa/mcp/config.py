@@ -16,6 +16,10 @@ class StdioServer:
     persistent: bool = True
     enabled: bool = True
 
+    def __post_init__(self) -> None:
+        if self.timeout <= 0:
+            raise ValueError("MCP server timeout must be > 0")
+
 
 @dataclass(frozen=True)
 class HttpServer:
@@ -26,6 +30,10 @@ class HttpServer:
     timeout: float = 30.0
     persistent: bool = False
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if self.timeout <= 0:
+            raise ValueError("MCP server timeout must be > 0")
 
 
 MCPServerConfig: TypeAlias = StdioServer | HttpServer

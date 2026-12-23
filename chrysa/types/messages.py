@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
@@ -71,6 +71,15 @@ ContentBlock: TypeAlias = (
 
 
 @dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any] = field(
+        default_factory=lambda: {"type": "object", "properties": {}}
+    )
+
+
+@dataclass(frozen=True)
 class ToolCall:
     id: str
     name: str
@@ -109,14 +118,6 @@ class Usage:
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
             total_tokens=total,
         )
-
-
-def _normalize_blocks(
-    content: str | Sequence[ContentBlock],
-) -> tuple[ContentBlock, ...]:
-    if isinstance(content, str):
-        return (TextBlock(content),) if content else ()
-    return tuple(content)
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,14 @@ class ToolResultMessage:
 Message: TypeAlias = UserMessage | AssistantMessage | ToolResultMessage
 
 
+def blocks_text(blocks: Iterable[ContentBlock]) -> str:
+    return "".join(b.text for b in blocks if isinstance(b, TextBlock))
+
+
+def has_media(blocks: Iterable[ContentBlock]) -> bool:
+    return any(isinstance(b, (ImageBlock, DocumentBlock)) for b in blocks)
+
+
 def is_real_user_turn(message: Message) -> bool:
     return isinstance(message, UserMessage) and not message.meta.get(SYNTHETIC_META_KEY)
 
@@ -227,10 +236,18 @@ def text_content(message: Message, *, include_injected: bool = False) -> str:
         if include_injected and isinstance(message, UserMessage)
         else message.content
     )
-    return "".join(b.text for b in blocks if isinstance(b, TextBlock))
+    return blocks_text(blocks)
 
 
 def thinking_content(message: AssistantMessage) -> str:
     return "".join(
         b.text for b in message.content if isinstance(b, ThinkingBlock) and b.text
     )
+
+
+def _normalize_blocks(
+    content: str | Sequence[ContentBlock],
+) -> tuple[ContentBlock, ...]:
+    if isinstance(content, str):
+        return (TextBlock(content),) if content else ()
+    return tuple(content)

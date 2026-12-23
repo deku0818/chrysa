@@ -19,22 +19,17 @@ from any_llm.exceptions import (
     UpstreamProviderError,
 )
 
-from chrysa.llm import (
+from chrysa import (
     AnyLLMClient,
+    AssistantMessage,
     AuthenticationError,
+    DocumentBlock,
+    ImageBlock,
     ModelCompletedEvent,
     ModelError,
     ModelRequest,
     PromptTooLongError,
     RateLimitError,
-    ToolSpec,
-    TransientModelError,
-    strip_foreign_reasoning,
-)
-from chrysa.testing import FakeModelClient, ModelClientContract, ScriptedTurn
-from chrysa.types import (
-    AssistantMessage,
-    ImageBlock,
     SearchEndEvent,
     SearchStartEvent,
     ServerToolResultBlock,
@@ -46,12 +41,16 @@ from chrysa.types import (
     ToolCall,
     ToolCallGeneratingEvent,
     ToolResultMessage,
+    ToolSpec,
+    TransientModelError,
     Usage,
     UsageEvent,
     UserMessage,
     text_content,
     thinking_content,
 )
+from chrysa.llm import strip_foreign_reasoning
+from chrysa.testing import FakeModelClient, ModelClientContract, ScriptedTurn
 
 
 class TestFakeModelClientContract(ModelClientContract):
@@ -247,7 +246,7 @@ async def test_anyllm_completion_streaming_and_tool_calls() -> None:
     assert stub.calls[0]["extra_body"] == {"enable_thinking": True}
 
 
-async def test_anyllm_responses_and_messages_modes() -> None:
+async def test_anyllm_responses_streaming_and_function_calls() -> None:
     resp_events = [
         SimpleNamespace(
             type="response.output_item.added",
@@ -298,6 +297,8 @@ async def test_anyllm_responses_and_messages_modes() -> None:
     assert thinking_content(msg_r) == "think"
     assert msg_r.tool_calls == (ToolCall(id="call_1", name="ping", arguments={"n": 2}),)
 
+
+async def test_anyllm_messages_thinking_and_signature() -> None:
     msg_events = [
         SimpleNamespace(
             type="content_block_start",
@@ -610,7 +611,7 @@ async def test_anyllm_messages_merges_usage_and_folds_cache() -> None:
     assert m2.usage.window_tokens == 1701
 
 
-async def test_anyllm_messages_and_responses_web_search_end_events() -> None:
+async def test_anyllm_messages_web_search_events() -> None:
     msg_events = [
         SimpleNamespace(
             type="content_block_start",
@@ -684,7 +685,8 @@ async def test_anyllm_messages_and_responses_web_search_end_events() -> None:
         for b in msg_m.content
     )
 
-    # Responses mode: inline results on web_search_call done AND url_citation fallback.
+
+async def test_anyllm_responses_web_search_citation_fallback() -> None:
     resp_events = [
         SimpleNamespace(
             type="response.output_item.added",
@@ -961,6 +963,19 @@ async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:
     assert items[-1]["type"] == "function_call_output"
     assert isinstance(items[-1]["output"], list)
     assert items[-1]["output"][1]["type"] == "input_image"
+
+    doc_msg = UserMessage.from_content(
+        [
+            DocumentBlock(source_type="base64", data="JVBERi0=", filename="report.pdf"),
+            DocumentBlock(source_type="base64", data="JVBERi0="),
+        ]
+    )
+    doc_payload = responses_mode.encode(
+        "gpt-5", ModelRequest(messages=(doc_msg,)), (doc_msg,)
+    )
+    doc_items = doc_payload["input_data"][0]["content"]
+    assert doc_items[0]["filename"] == "report.pdf"
+    assert doc_items[1]["filename"] == "document.pdf"
 
 
 async def test_anyllm_precise_exception_hierarchy_retry_after_and_default_zero_retries(

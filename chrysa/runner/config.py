@@ -19,6 +19,51 @@ DEFAULT_TOOL_TRUNCATION_PROMPT = (
 )
 
 
+@dataclass(frozen=True)
+class RunnerConfig:
+    max_iterations: int = 500
+    max_retries: int = 3
+    retry_delay: float = 1.0
+    retry_max_delay: float = 30.0
+    max_tool_concurrency: int | None = 8
+    tool_max_bytes: int = 64_000
+    round_max_bytes: int | None = 200_000
+    batch_tool_approvals: bool = False
+    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
+    tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
+
+    def __post_init__(self) -> None:
+        if self.max_iterations <= 0:
+            raise ValueError("max_iterations must be > 0")
+        if self.max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        if self.retry_delay < 0:
+            raise ValueError("retry_delay must be >= 0")
+        if self.retry_max_delay < 0:
+            raise ValueError("retry_max_delay must be >= 0")
+        if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
+            raise ValueError("max_tool_concurrency must be > 0 or None")
+
+
+@dataclass(frozen=True)
+class RunContext:
+    workspace: str | None = None
+    tool_args: dict[str, Any] = field(default_factory=dict)
+    state: dict[str, Any] = field(default_factory=dict)
+    inbox: Inbox | None = None
+    drain_token: DrainToken | None = None
+
+
+@dataclass(frozen=True)
+class RunResult:
+    session_id: str
+    assistant_message: AssistantMessage | None = None
+    paused: PendingInteraction | None = None
+    drained: bool = False
+    usage: Usage | None = None
+    events: tuple[RuntimeEvent, ...] = ()
+
+
 class DrainToken:
     """Cooperative shutdown signal checked at clean loop step boundaries."""
 
@@ -60,48 +105,3 @@ class Inbox:
         out = list(self._items)
         self._items.clear()
         return out
-
-
-@dataclass
-class RunContext:
-    workspace: str | None = None
-    tool_args: dict[str, Any] = field(default_factory=dict)
-    state: dict[str, Any] = field(default_factory=dict)
-    inbox: Inbox | None = None
-    drain_token: DrainToken | None = None
-
-
-@dataclass(frozen=True)
-class RunnerConfig:
-    max_iterations: int = 500
-    max_retries: int = 3
-    retry_delay: float = 1.0
-    retry_max_delay: float = 30.0
-    max_tool_concurrency: int | None = 8
-    tool_max_bytes: int = 64_000
-    round_max_bytes: int | None = 200_000
-    batch_tool_approvals: bool = False
-    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
-    tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
-
-    def __post_init__(self) -> None:
-        if self.max_iterations <= 0:
-            raise ValueError("max_iterations must be > 0")
-        if self.max_retries < 0:
-            raise ValueError("max_retries must be >= 0")
-        if self.retry_delay < 0:
-            raise ValueError("retry_delay must be >= 0")
-        if self.retry_max_delay < 0:
-            raise ValueError("retry_max_delay must be >= 0")
-        if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
-            raise ValueError("max_tool_concurrency must be > 0 or None")
-
-
-@dataclass(frozen=True)
-class RunResult:
-    session_id: str
-    assistant_message: AssistantMessage | None = None
-    paused: PendingInteraction | None = None
-    drained: bool = False
-    usage: Usage | None = None
-    events: tuple[RuntimeEvent, ...] = ()

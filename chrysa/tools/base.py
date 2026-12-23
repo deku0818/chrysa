@@ -10,13 +10,12 @@ from typing import Any, Protocol, get_type_hints, overload, runtime_checkable
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import BaseModel, create_model
 
-from chrysa.llm.base import ToolSpec
 from chrysa.types.interaction import (
     InteractionRequest,
     InteractionResponse,
     PauseSignal,
 )
-from chrysa.types.messages import ContentBlock, TextBlock
+from chrysa.types.messages import ContentBlock, TextBlock, ToolSpec
 
 InteractionRequester = Callable[
     [InteractionRequest], Awaitable[InteractionResponse | PauseSignal]
@@ -116,73 +115,6 @@ class ToolProvider(Protocol):
     async def get_tools(self, names: Sequence[str] | None = None) -> Sequence[Tool]: ...
 
 
-def _validate_arguments(
-    arguments: dict[str, Any], schema: dict[str, Any]
-) -> str | None:
-    try:
-        validator = Draft202012Validator(schema)
-        errors = list(validator.iter_errors(arguments))
-    except SchemaError:
-        return None
-    if not errors:
-        return None
-    formatted = []
-    for err in errors[:5]:
-        path = "/".join(str(p) for p in err.absolute_path) or "<root>"
-        formatted.append(f"{path}: {err.message}")
-    return "; ".join(formatted)
-
-
-def _is_tool_context_param(param: inspect.Parameter, resolved_ann: Any) -> bool:
-    if resolved_ann is ToolContext:
-        return True
-    ann = param.annotation
-    if isinstance(ann, str):
-        base = ann.split("|")[0].strip().rsplit(".", 1)[-1]
-        if base == "ToolContext":
-            return True
-    return False
-
-
-def _infer_schema(
-    fn: Callable[..., Any],
-    args_schema: type[BaseModel] | dict[str, Any] | None,
-) -> tuple[dict[str, Any], str | None, type[BaseModel] | None]:
-    sig = inspect.signature(fn)
-    try:
-        hints = get_type_hints(fn, include_extras=True)
-    except Exception:
-        hints = {}
-
-    ctx_param_name: str | None = None
-    model_fields: dict[str, Any] = {}
-    for pname, param in sig.parameters.items():
-        if param.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
-            continue
-        resolved = hints.get(pname, param.annotation)
-        if _is_tool_context_param(param, resolved):
-            ctx_param_name = pname
-            continue
-        field_type = Any if resolved is inspect.Parameter.empty else resolved
-        default = ... if param.default is inspect.Parameter.empty else param.default
-        model_fields[pname] = (field_type, default)
-
-    if isinstance(args_schema, dict):
-        return dict(args_schema), ctx_param_name, None
-    if isinstance(args_schema, type) and issubclass(args_schema, BaseModel):
-        return args_schema.model_json_schema(), ctx_param_name, args_schema
-    if not model_fields:
-        return {"type": "object", "properties": {}}, ctx_param_name, None
-
-    dyn_model = create_model(f"{fn.__name__}_Args", **model_fields)
-    schema = dyn_model.model_json_schema()
-    schema.pop("title", None)
-    return schema, ctx_param_name, dyn_model
-
-
 @overload
 def tool(fn: Callable[..., Any]) -> Tool: ...
 
@@ -218,7 +150,8 @@ def tool(
         tool_name = name or func.__name__
         raw_doc = description if description is not None else (func.__doc__ or "")
         tool_desc = inspect.cleandoc(raw_doc) if raw_doc else ""
-        schema, ctx_param, schema_model = _infer_schema(func, args_schema)
+        ctx_param, fields = _inspect_tool_signature(func)
+        schema, schema_model = _resolve_tool_schema(func.__name__, fields, args_schema)
         is_async = inspect.iscoroutinefunction(func)
 
         async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -245,6 +178,74 @@ def tool(
             timeout=timeout,
         )
 
-    if fn is not None:
-        return decorator(fn)
-    return decorator
+    return decorator(fn) if fn is not None else decorator
+
+
+def _validate_arguments(
+    arguments: dict[str, Any], schema: dict[str, Any]
+) -> str | None:
+    try:
+        errors = list(Draft202012Validator(schema).iter_errors(arguments))
+    except SchemaError:
+        return None
+    if not errors:
+        return None
+    return "; ".join(
+        f"{'/'.join(map(str, err.absolute_path)) or '<root>'}: {err.message}"
+        for err in errors[:5]
+    )
+
+
+def _is_tool_context_param(param: inspect.Parameter, resolved_ann: Any) -> bool:
+    if resolved_ann is ToolContext:
+        return True
+    ann = param.annotation
+    return (
+        isinstance(ann, str)
+        and ann.split("|")[0].strip().rsplit(".", 1)[-1] == "ToolContext"
+    )
+
+
+def _inspect_tool_signature(
+    fn: Callable[..., Any],
+) -> tuple[str | None, dict[str, Any]]:
+    sig = inspect.signature(fn)
+    try:
+        hints = get_type_hints(fn, include_extras=True)
+    except Exception:
+        hints = {}
+
+    ctx_param_name: str | None = None
+    model_fields: dict[str, Any] = {}
+    for pname, param in sig.parameters.items():
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        resolved = hints.get(pname, param.annotation)
+        if _is_tool_context_param(param, resolved):
+            ctx_param_name = pname
+            continue
+        field_type = Any if resolved is inspect.Parameter.empty else resolved
+        default = ... if param.default is inspect.Parameter.empty else param.default
+        model_fields[pname] = (field_type, default)
+    return ctx_param_name, model_fields
+
+
+def _resolve_tool_schema(
+    func_name: str,
+    model_fields: dict[str, Any],
+    args_schema: type[BaseModel] | dict[str, Any] | None,
+) -> tuple[dict[str, Any], type[BaseModel] | None]:
+    if isinstance(args_schema, dict):
+        return dict(args_schema), None
+    if isinstance(args_schema, type) and issubclass(args_schema, BaseModel):
+        return args_schema.model_json_schema(), args_schema
+    if not model_fields:
+        return {"type": "object", "properties": {}}, None
+
+    dyn_model = create_model(f"{func_name}_Args", **model_fields)
+    schema = dyn_model.model_json_schema()
+    schema.pop("title", None)
+    return schema, dyn_model

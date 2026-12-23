@@ -13,20 +13,19 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
 from pydantic import BaseModel, Field
 
-from chrysa.mcp import (
+from chrysa import (
+    HttpServer,
+    ImageBlock,
     MCPPool,
     StdioServer,
-    convert_mcp_result,
-)
-from chrysa.tools import (
+    TextBlock,
     ToolContext,
     ToolRegistry,
     ToolResult,
     tool,
-    truncate_tool_batch,
-    truncate_tool_result,
 )
-from chrysa.types import ImageBlock, TextBlock
+from chrysa.mcp import convert_mcp_result
+from chrysa.tools import truncate_tool_batch, truncate_tool_result
 
 
 async def test_tool_decorator_with_future_annotations_and_context() -> None:
@@ -219,6 +218,11 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
     assert res.content == (TextBlock("found:chrysa:acme"),)
     assert fake_session.closed == 1
     assert len(fake_session.calls) == 2
+
+    with pytest.raises(ValueError):
+        StdioServer(name="bad", command="cmd", timeout=0)
+    with pytest.raises(ValueError):
+        HttpServer(name="bad", url="https://mcp.test", timeout=-5.0)
 
 
 async def test_tool_args_schema_instantiates_nested_pydantic_models() -> None:

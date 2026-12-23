@@ -23,16 +23,21 @@ class InteractionRequest:
 
 @dataclass(frozen=True)
 class PendingInteraction:
-    """An InteractionRequest bound by the runner to the tool call and stage it suspends."""
+    """An InteractionRequest bound by the runner to the tool call(s) and stage it suspends."""
 
     request: InteractionRequest
     tool_call_id: str
     stage: InteractionStage
     created_at: float = field(default_factory=time.time)
+    tool_call_ids: tuple[str, ...] = ()
 
     @property
     def interaction_id(self) -> str:
         return self.request.interaction_id
+
+    @property
+    def target_call_ids(self) -> tuple[str, ...]:
+        return self.tool_call_ids or ((self.tool_call_id,) if self.tool_call_id else ())
 
 
 @dataclass(frozen=True)

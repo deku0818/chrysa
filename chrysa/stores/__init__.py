@@ -1,12 +1,16 @@
 from chrysa.stores._sql import TableSchema
 from chrysa.stores.base import (
-    ActiveContext,
+    ALL_SEARCH_SCOPES,
     BaseKVStore,
     BaseSessionStore,
     CompactionRecord,
     HistoryPage,
+    ModelContext,
+    SearchHit,
+    SearchScope,
     SessionRecord,
     StoredMessage,
+    TurnSummary,
 )
 from chrysa.stores.codec import AesCodec, JsonCodec, PayloadCodec
 from chrysa.stores.file import FileKVStore, FileSessionStore
@@ -26,11 +30,11 @@ from chrysa.stores.sqlite import (
 )
 
 __all__ = [
+    "ALL_SEARCH_SCOPES",
     "POSTGRES_KV_SCHEMA",
     "POSTGRES_SESSION_SCHEMAS",
     "SQLITE_KV_SCHEMA",
     "SQLITE_SESSION_SCHEMAS",
-    "ActiveContext",
     "AesCodec",
     "BaseKVStore",
     "BaseSessionStore",
@@ -42,9 +46,12 @@ __all__ = [
     "InMemorySessionStore",
     "InProcessSessionLock",
     "JsonCodec",
+    "ModelContext",
     "PayloadCodec",
     "PostgresKVStore",
     "PostgresSessionStore",
+    "SearchHit",
+    "SearchScope",
     "SessionBusyError",
     "SessionLock",
     "SessionRecord",
@@ -52,4 +59,5 @@ __all__ = [
     "SqliteSessionStore",
     "StoredMessage",
     "TableSchema",
+    "TurnSummary",
 ]

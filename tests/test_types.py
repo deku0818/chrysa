@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from chrysa.types import (
+from chrysa import (
     COMPACT_TAG,
     REMINDER_TAG,
     AssistantMessage,
     Usage,
     UserMessage,
+    wrap_tag,
+)
+from chrysa.types import (
     context_window_tokens,
     estimate_tokens,
     message_size,
     truncate_text_to_max_bytes,
-    wrap_tag,
 )
 
 

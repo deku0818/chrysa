@@ -30,10 +30,6 @@ def text_size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def _json_size(value: object) -> int:
-    return text_size(json.dumps(value, ensure_ascii=False))
-
-
 def block_size(block: ContentBlock) -> int:
     match block:
         case TextBlock() | ThinkingBlock():
@@ -82,3 +78,7 @@ def context_window_tokens(messages: Sequence[Message]) -> int:
             return msg.usage.window_tokens + estimate_tokens(tail_bytes)
         tail_bytes += message_size(msg)
     return estimate_tokens(tail_bytes)
+
+
+def _json_size(value: object) -> int:
+    return text_size(json.dumps(value, ensure_ascii=False))

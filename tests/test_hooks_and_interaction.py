@@ -5,25 +5,30 @@ import sys
 
 import pytest
 
-from chrysa.hooks import (
-    CTX_DIGEST_KEY,
+from chrysa import (
+    CompositeObserver,
     HookAdditionalContext,
     HookBlock,
     HookContext,
     HookRegistry,
+    HttpHook,
+    InProcessInteractionChannel,
+    InteractionRequest,
+    InteractionResponse,
+    NullObserver,
+    PendingInteraction,
     ShellHook,
+    TextBlock,
+    TurnStartEvent,
+    UserMessage,
+    text_content,
+)
+from chrysa.hooks import (
+    CTX_DIGEST_KEY,
     apply_hook_additions,
     build_hook_reminders,
     parse_wire_output,
 )
-from chrysa.interaction import (
-    InProcessInteractionChannel,
-    InteractionRequest,
-    InteractionResponse,
-    PendingInteraction,
-)
-from chrysa.observability import CompositeObserver, NullObserver
-from chrysa.types import TextBlock, TurnStartEvent, UserMessage, text_content
 
 
 async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
@@ -82,6 +87,11 @@ async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
         )
         is None
     )
+
+    with pytest.raises(ValueError):
+        ShellHook(["echo"], timeout=0)
+    with pytest.raises(ValueError):
+        HttpHook("https://hooks.test/run", timeout=-1.0)
 
 
 async def test_hook_stateful_digest_and_transient_none() -> None:

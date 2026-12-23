@@ -23,6 +23,7 @@ from chrysa.types.events import (
     UsageEvent,
 )
 from chrysa.types.interaction import (
+    APPROVE_DECISIONS,
     InteractionRequest,
     InteractionResponse,
     InteractionStage,
@@ -42,8 +43,11 @@ from chrysa.types.messages import (
     ThinkingBlock,
     ToolCall,
     ToolResultMessage,
+    ToolSpec,
     Usage,
     UserMessage,
+    blocks_text,
+    has_media,
     is_real_user_turn,
     new_message_id,
     text_content,
@@ -64,6 +68,7 @@ from chrysa.types.sizing import (
 from chrysa.types.xml import COMPACT_TAG, REMINDER_TAG, wrap_tag
 
 __all__ = [
+    "APPROVE_DECISIONS",
     "BYTES_PER_TOKEN",
     "COMPACT_TAG",
     "DOCUMENT_SIZE_BYTES",
@@ -104,6 +109,7 @@ __all__ = [
     "ToolCallGeneratingEvent",
     "ToolCallStartEvent",
     "ToolResultMessage",
+    "ToolSpec",
     "TurnEndEvent",
     "TurnRollbackEvent",
     "TurnStartEvent",
@@ -111,9 +117,11 @@ __all__ = [
     "UsageEvent",
     "UserMessage",
     "block_size",
+    "blocks_text",
     "context_window_tokens",
     "estimate_tokens",
     "from_data",
+    "has_media",
     "is_real_user_turn",
     "message_size",
     "new_message_id",

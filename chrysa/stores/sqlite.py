@@ -22,8 +22,33 @@ from chrysa.stores.lock import SessionLock
 if TYPE_CHECKING:
     import aiosqlite
 
-SQLITE_SESSION_SCHEMAS = session_schemas(real="REAL", blob="BLOB")
+SQLITE_SESSION_SCHEMAS = session_schemas(real="REAL", blob="BLOB", sqlite_fts=True)
 SQLITE_KV_SCHEMA = kv_schema(real="REAL", blob="BLOB")
+
+
+class SqliteSessionStore(SqlSessionStore):
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        codec: PayloadCodec | None = None,
+        session_lock: SessionLock | None = None,
+    ) -> None:
+        super().__init__(
+            _SqliteBackend(str(db_path)),
+            SQLITE_SESSION_SCHEMAS,
+            codec=codec,
+            session_lock=session_lock,
+            like_op="LIKE",
+            fts_table="chrysa_message_fts",
+        )
+
+
+class SqliteKVStore(SqlKVStore):
+    def __init__(
+        self, db_path: str | Path, *, codec: PayloadCodec | None = None
+    ) -> None:
+        super().__init__(_SqliteBackend(str(db_path)), SQLITE_KV_SCHEMA, codec=codec)
 
 
 class _SqliteConnection(SqlConnection):
@@ -70,9 +95,7 @@ class _SqliteBackend(SqlBackend):
                 await conn.execute("PRAGMA busy_timeout = 5000")
                 if not in_memory:
                     await conn.execute("PRAGMA journal_mode = WAL")
-                for schema in schemas:
-                    for statement in schema.statements:
-                        await conn.execute(statement)
+                await _SqliteConnection(conn).apply_schemas(schemas)
             except BaseException:
                 await conn.close()
                 raise
@@ -87,42 +110,21 @@ class _SqliteBackend(SqlBackend):
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[SqlConnection]:
         async with self._lock:
-            if self._conn is None:
-                raise RuntimeError("SQLite store is not initialized; call setup()")
-            yield _SqliteConnection(self._conn)
+            yield _SqliteConnection(self._require_conn())
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[SqlConnection]:
         async with self._lock:
-            if self._conn is None:
-                raise RuntimeError("SQLite store is not initialized; call setup()")
-            await self._conn.execute("BEGIN IMMEDIATE")
+            conn = self._require_conn()
+            await conn.execute("BEGIN IMMEDIATE")
             try:
-                yield _SqliteConnection(self._conn)
+                yield _SqliteConnection(conn)
             except BaseException:
-                await self._conn.execute("ROLLBACK")
+                await conn.execute("ROLLBACK")
                 raise
-            await self._conn.execute("COMMIT")
+            await conn.execute("COMMIT")
 
-
-class SqliteSessionStore(SqlSessionStore):
-    def __init__(
-        self,
-        db_path: str | Path,
-        *,
-        codec: PayloadCodec | None = None,
-        session_lock: SessionLock | None = None,
-    ) -> None:
-        super().__init__(
-            _SqliteBackend(str(db_path)),
-            SQLITE_SESSION_SCHEMAS,
-            codec=codec,
-            session_lock=session_lock,
-        )
-
-
-class SqliteKVStore(SqlKVStore):
-    def __init__(
-        self, db_path: str | Path, *, codec: PayloadCodec | None = None
-    ) -> None:
-        super().__init__(_SqliteBackend(str(db_path)), SQLITE_KV_SCHEMA, codec=codec)
+    def _require_conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLite store is not initialized; call setup()")
+        return self._conn

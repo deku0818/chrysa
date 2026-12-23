@@ -11,40 +11,12 @@ from chrysa.types.messages import Message, TextBlock, UserMessage
 CTX_DIGEST_KEY = "ctx_digest"
 
 
-def _hash_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
-
-
 def latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
     for msg in reversed(messages):
         digest = msg.meta.get(CTX_DIGEST_KEY)
         if isinstance(digest, dict):
             return digest
     return {}
-
-
-def _collect_additions(
-    results: Iterable[HookResult],
-    history: Sequence[Message],
-) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, str], bool]:
-    prev_digest = latest_ctx_digest(history)
-    new_digest = dict(prev_digest)
-    has_stateful = bool(prev_digest)
-    items: list[tuple[str, dict[str, Any]]] = []
-
-    for res in results:
-        if not isinstance(res, HookAdditionalContext) or not res.text.strip():
-            continue
-        if res.key:
-            has_stateful = True
-            digest = _hash_text(res.text)
-            if new_digest.get(res.key) == digest:
-                continue
-            new_digest[res.key] = digest
-        if rendered := res.render():
-            items.append((rendered, res.meta))
-
-    return items, new_digest, has_stateful
 
 
 def apply_hook_additions(
@@ -54,22 +26,17 @@ def apply_hook_additions(
 ) -> UserMessage:
     """Prepend rendered HookAdditionalContext blocks onto a UserMessage with
     optional ``key``-based incremental SHA-256 deduplication."""
-    items, new_digest, has_stateful = _collect_additions(results, history)
-    keep_digest = has_stateful and bool(new_digest)
-    if not items and not keep_digest:
+    items, new_digest = _collect_additions(results, history)
+    if not items and not new_digest:
         return message
     meta = dict(message.meta)
     for _, item_meta in items:
         if item_meta:
             meta.update(item_meta)
-    if keep_digest:
+    if new_digest:
         meta[CTX_DIGEST_KEY] = new_digest
     blocks = tuple(TextBlock(text) for text, _ in items)
-    return replace(
-        message,
-        injected=(*blocks, *message.injected),
-        meta=meta,
-    )
+    return replace(message, injected=(*blocks, *message.injected), meta=meta)
 
 
 def build_hook_reminders(
@@ -78,7 +45,7 @@ def build_hook_reminders(
 ) -> list[UserMessage]:
     """Convert HookAdditionalContext items from PostToolUse / Stop into
     synthetic UserMessages, honoring ``key`` deduplication when present."""
-    items, new_digest, _ = _collect_additions(results, history)
+    items, new_digest = _collect_additions(results, history)
     if not items:
         return []
     messages = [UserMessage.synthetic(text, meta) for text, meta in items]
@@ -86,3 +53,28 @@ def build_hook_reminders(
         last = messages[-1]
         messages[-1] = replace(last, meta={**last.meta, CTX_DIGEST_KEY: new_digest})
     return messages
+
+
+def _collect_additions(
+    results: Iterable[HookResult],
+    history: Sequence[Message],
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, str]]:
+    new_digest = dict(latest_ctx_digest(history))
+    items: list[tuple[str, dict[str, Any]]] = []
+
+    for res in results:
+        if not isinstance(res, HookAdditionalContext) or not res.text.strip():
+            continue
+        if res.key:
+            digest = _hash_text(res.text)
+            if new_digest.get(res.key) == digest:
+                continue
+            new_digest[res.key] = digest
+        if rendered := res.render():
+            items.append((rendered, res.meta))
+
+    return items, new_digest
+
+
+def _hash_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
