@@ -1060,3 +1060,61 @@ async def test_anyllm_precise_exception_hierarchy_retry_after_and_default_zero_r
     created_calls.clear()
     AnyLLMClient("openai", "gpt-5", api_key="k", max_retries=4)
     assert created_calls[-1]["max_retries"] == 4
+
+
+async def test_model_options_defaults_and_with_options_sharing_client() -> None:
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="ok",
+                        tool_calls=None,
+                        extra_content=None,
+                    ),
+                )
+            ],
+            usage=None,
+        )
+    ]
+    stub = _StubAnyLLM(chunks=chunks)
+    base = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet-4-6",
+        client=stub,  # type: ignore[arg-type]
+        max_tokens=4096,
+        temperature=0.2,
+        cache_control={"type": "ephemeral"},
+        builtin_tools=({"type": "web_search"},),
+        extra_headers={"X-Base": "1"},
+        provider_options={"top_p": 0.9},
+    )
+    await base.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert stub.calls[0]["max_tokens"] == 4096
+    assert stub.calls[0]["temperature"] == 0.2
+    assert stub.calls[0]["tools"] == [{"type": "web_search"}]
+    assert stub.calls[0]["extra_headers"] == {"X-Base": "1"}
+    assert stub.calls[0]["top_p"] == 0.9
+
+    derived = base.with_options(
+        max_tokens=None,
+        temperature=0.7,
+        extra_headers={"X-Derived": "2"},
+    )
+    assert derived._client is base._client
+    assert base.options.max_tokens == 4096
+    assert derived.options.max_tokens is None
+
+    stub.chunks = list(chunks)  # type: ignore[attr-defined]
+    await derived.complete(
+        ModelRequest(
+            messages=(UserMessage.from_content("hi2"),),
+            max_tokens=1024,
+            extra_headers={"X-Req": "3"},
+        )
+    )
+    assert stub.calls[1]["max_tokens"] == 1024
+    assert stub.calls[1]["temperature"] == 0.7
+    assert stub.calls[1]["extra_headers"] == {"X-Derived": "2", "X-Req": "3"}

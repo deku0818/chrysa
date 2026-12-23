@@ -2,24 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
-import operator
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from functools import reduce
-from typing import Any, assert_never
+from typing import Any, Literal, assert_never
 
 from chrysa.compact.base import BaseCompactor, active_messages
 from chrysa.hooks.dispatch import HookRegistry
-from chrysa.hooks.inject import ContextInjector
-from chrysa.hooks.schema import (
-    HookAdditionalContext,
-    HookBlock,
-    HookContext,
-    HookEvent,
-    HookResult,
-)
+from chrysa.hooks.inject import apply_hook_additions, build_hook_reminders
+from chrysa.hooks.schema import HookBlock, HookContext, HookEvent
 from chrysa.interaction.base import (
     Allow,
     AllowAllAuthorizer,
@@ -28,6 +20,7 @@ from chrysa.interaction.base import (
     InteractionChannel,
     ToolAuthorizer,
 )
+from chrysa.interaction.durable import DurableInteractionChannel
 from chrysa.llm.base import (
     BaseModelClient,
     ModelCompletedEvent,
@@ -37,13 +30,14 @@ from chrysa.llm.base import (
     RateLimitError,
     TransientModelError,
 )
-from chrysa.observability.base import NullObserver, RunObserver
-from chrysa.runner.config import RunContext, RunOptions, RunResult
-from chrysa.stores.base import BaseSessionStore
+from chrysa.observability.base import CompositeObserver, NullObserver, RunObserver
+from chrysa.runner.config import RunContext, RunnerConfig, RunResult
+from chrysa.stores.base import BaseSessionStore, SessionRecord
 from chrysa.stores.memory import InMemorySessionStore
-from chrysa.tools.base import Tool, ToolContext, ToolResult
+from chrysa.tools.base import Tool, ToolContext, ToolProvider, ToolResult
 from chrysa.tools.registry import ToolRegistry
-from chrysa.tools.truncation import truncate_tool_batch
+from chrysa.tools.truncation import OverflowSink, truncate_tool_batch
+from chrysa.types._sentinel import UNSET, Unset
 from chrysa.types.events import (
     CompactedEvent,
     CompactEndEvent,
@@ -101,7 +95,49 @@ class _Ask:
 
 Emit = Callable[[RuntimeEvent], Awaitable[None]]
 CallOutcome = _CallResult | PauseSignal
+InteractionSpec = InteractionChannel | Literal["durable"] | None
+ObserverSpec = RunObserver | Sequence[RunObserver] | None
+ToolSource = ToolRegistry | ToolProvider | Sequence[Tool]
 _HALTING = (RunPausedEvent, TurnEndEvent)
+
+
+def _normalize_tools(tools: ToolSource) -> ToolRegistry:
+    if isinstance(tools, ToolRegistry):
+        return tools
+    if isinstance(tools, ToolProvider):
+        reg = ToolRegistry()
+        reg.register_provider("default", tools)
+        return reg
+    return ToolRegistry(tools)
+
+
+def _resolve_workspace(session: SessionRecord | None, ctx: RunContext) -> str:
+    if ctx.workspace is not None:
+        return ctx.workspace
+    return session.workspace if session is not None else ""
+
+
+def _normalize_observer(observer: ObserverSpec) -> RunObserver:
+    if observer is None:
+        return NullObserver()
+    if isinstance(observer, RunObserver):
+        return observer
+    items = list(observer)
+    if not items:
+        return NullObserver()
+    return items[0] if len(items) == 1 else CompositeObserver(items)
+
+
+def _resolve_interaction(
+    spec: InteractionSpec, store: BaseSessionStore
+) -> InteractionChannel | None:
+    if spec is None:
+        return None
+    if spec == "durable":
+        return DurableInteractionChannel(store)
+    if isinstance(spec, str):
+        raise ValueError(f"Unsupported interaction mode: {spec!r}")
+    return spec
 
 
 def _last_assistant(messages: Sequence[Message]) -> AssistantMessage | None:
@@ -152,14 +188,6 @@ def _interaction_answer(
     return ToolResult.text(answer, is_error=response.decision == "cancel")
 
 
-def _reminders(results: Iterable[HookResult]) -> list[UserMessage]:
-    return [
-        UserMessage.synthetic(text, r.meta)
-        for r in results
-        if isinstance(r, HookAdditionalContext) and (text := r.render())
-    ]
-
-
 def _interrupted_reply(
     text: Sequence[str], thinking: Sequence[str], origin: tuple[str, ...]
 ) -> AssistantMessage | None:
@@ -205,17 +233,19 @@ def _add_usage(total: Usage | None, delta: Usage | None) -> Usage | None:
 
 
 def _compute_retry_delay(
-    err: TransientModelError, opts: RunOptions, attempt: int
+    err: TransientModelError, cfg: RunnerConfig, attempt: int
 ) -> float | None:
     if err.retry_after is not None:
-        return err.retry_after if err.retry_after <= opts.retry_max_delay else None
-    cap = min(opts.retry_delay * (2 ** (attempt - 1)), opts.retry_max_delay)
+        return err.retry_after if err.retry_after <= cfg.retry_max_delay else None
+    cap = min(cfg.retry_delay * (2 ** (attempt - 1)), cfg.retry_max_delay)
     return random.uniform(cap * 0.5, cap) if cap > 0 else 0.0
 
 
-def _effective_output_limit(opts: RunOptions, message: AssistantMessage) -> int | None:
-    if opts.max_tokens and opts.max_tokens > 0:
-        return opts.max_tokens
+def _effective_output_limit(
+    request: ModelRequest, message: AssistantMessage
+) -> int | None:
+    if request.max_tokens and request.max_tokens > 0:
+        return request.max_tokens
     if message.usage and message.usage.output_tokens > 0:
         return message.usage.output_tokens
     return None
@@ -237,37 +267,82 @@ def _turn_complete(
 
 class AgentRunner:
     """Explicit async agent loop composing pluggable model, store, tools,
-    hooks, authorizer, interaction channel, compactor, and observer.
+    hooks, authorizer, interaction channel, compactor, overflow sink, and observer.
     """
 
     def __init__(
         self,
         model: BaseModelClient,
         *,
+        system_prompt: str | None = None,
+        tools: ToolSource = (),
         store: BaseSessionStore | None = None,
-        tools: ToolRegistry | Sequence[Tool] = (),
-        hooks: HookRegistry | None = None,
-        context_injector: ContextInjector | None = None,
-        authorizer: ToolAuthorizer | None = None,
-        interaction: InteractionChannel | None = None,
         compactor: BaseCompactor | None = None,
-        observer: RunObserver | None = None,
-        default_options: RunOptions | None = None,
+        hooks: HookRegistry | None = None,
+        authorizer: ToolAuthorizer | None = None,
+        interaction: InteractionSpec = None,
+        overflow_sink: OverflowSink | None = None,
+        observer: ObserverSpec = None,
+        config: RunnerConfig | None = None,
     ) -> None:
         self.model = model
+        self.system_prompt = system_prompt
+        self.tools: ToolRegistry = _normalize_tools(tools)
         self.store: BaseSessionStore = store or InMemorySessionStore()
-        if isinstance(tools, ToolRegistry):
-            self.tools = tools
-        else:
-            self.tools = ToolRegistry()
-            self.tools.register_tools(tools)
-        self.hooks = hooks or HookRegistry()
-        self.context_injector = context_injector
-        self.authorizer: ToolAuthorizer = authorizer or AllowAllAuthorizer()
-        self.interaction = interaction
         self.compactor = compactor
-        self.observer: RunObserver = observer or NullObserver()
-        self.default_options = default_options or RunOptions()
+        self.hooks = hooks or HookRegistry()
+        self.authorizer: ToolAuthorizer = authorizer or AllowAllAuthorizer()
+        self._interaction_spec: InteractionSpec = interaction
+        self.interaction: InteractionChannel | None = _resolve_interaction(
+            interaction, self.store
+        )
+        self.overflow_sink = overflow_sink
+        self.observer: RunObserver = _normalize_observer(observer)
+        self.config: RunnerConfig = config or RunnerConfig()
+
+    def override(
+        self,
+        *,
+        model: BaseModelClient | Unset = UNSET,
+        system_prompt: str | Unset | None = UNSET,
+        tools: ToolSource | Unset = UNSET,
+        store: BaseSessionStore | Unset = UNSET,
+        compactor: BaseCompactor | Unset | None = UNSET,
+        hooks: HookRegistry | Unset | None = UNSET,
+        authorizer: ToolAuthorizer | Unset | None = UNSET,
+        interaction: InteractionSpec | Unset = UNSET,
+        overflow_sink: OverflowSink | Unset | None = UNSET,
+        observer: ObserverSpec | Unset = UNSET,
+        config: RunnerConfig | Unset = UNSET,
+    ) -> AgentRunner:
+        """Derive a lightweight runner view with only the specified fields replaced."""
+        return AgentRunner(
+            self.model if isinstance(model, Unset) else model,
+            system_prompt=(
+                self.system_prompt
+                if isinstance(system_prompt, Unset)
+                else system_prompt
+            ),
+            tools=self.tools if isinstance(tools, Unset) else tools,
+            store=self.store if isinstance(store, Unset) else store,
+            compactor=self.compactor if isinstance(compactor, Unset) else compactor,
+            hooks=self.hooks if isinstance(hooks, Unset) else hooks,
+            authorizer=(
+                self.authorizer if isinstance(authorizer, Unset) else authorizer
+            ),
+            interaction=(
+                self._interaction_spec
+                if isinstance(interaction, Unset)
+                else interaction
+            ),
+            overflow_sink=(
+                self.overflow_sink
+                if isinstance(overflow_sink, Unset)
+                else overflow_sink
+            ),
+            observer=self.observer if isinstance(observer, Unset) else observer,
+            config=self.config if isinstance(config, Unset) else config,
+        )
 
     # ── Public API ──
 
@@ -276,26 +351,27 @@ class AgentRunner:
         session_id: str,
         user_input: str | UserMessage | Sequence[UserMessage] | None = None,
         *,
-        options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
-        opts = options or self.default_options
-        ctx = context or RunContext(session_id=session_id)
+        ctx = context or RunContext()
 
         async with self.store.acquire_session(session_id):
-            if await self.store.get_session(session_id) is None:
+            session = await self.store.get_session(session_id)
+            workspace = _resolve_workspace(session, ctx)
+            if session is None:
                 await self.hooks.dispatch_collect(
-                    self._hook_ctx("SessionStart", session_id, (), ctx)
+                    self._hook_ctx("SessionStart", session_id, workspace, (), ctx)
                 )
             else:
                 await self._recover_stale_state(session_id)
 
             if user_input is None:
+                await self._sync_workspace(session, ctx)
                 yield await self._emit(
                     session_id,
                     TurnStartEvent(session_id=session_id, user_message_id=""),
                 )
-                async for ev in self._run_loop(session_id, opts, ctx):
+                async for ev in self._run_loop(session_id, workspace, ctx):
                     yield ev
                 return
 
@@ -313,6 +389,7 @@ class AgentRunner:
             submit_ctx = self._hook_ctx(
                 "UserPromptSubmit",
                 session_id,
+                workspace,
                 (*history, *leading, user_msg),
                 ctx,
             )
@@ -328,43 +405,36 @@ class AgentRunner:
                 yield await self._emit(session_id, _turn_complete(session_id, None))
                 return
 
-            additions = [
-                r
-                for r in results
-                if isinstance(r, HookAdditionalContext) and r.render()
-            ]
-            if additions:
-                user_msg = replace(
-                    user_msg,
-                    injected=(
-                        *(TextBlock(r.render()) for r in additions),
-                        *user_msg.injected,
-                    ),
-                    meta=reduce(
-                        operator.or_, (r.meta for r in additions), user_msg.meta
-                    ),
-                )
-            injected_msg = (
-                await self.context_injector.inject(
-                    user_msg, (*history, *leading), submit_ctx
-                )
-                if self.context_injector is not None
-                else user_msg
+            candidate_msg = apply_hook_additions(
+                user_msg, results, (*history, *leading)
             )
 
             compacted = False
             initial_usage: Usage | None = None
             async for ev in self._compact(
-                session_id, opts, ctx, force=False, pending=(*leading, injected_msg)
+                session_id,
+                workspace,
+                ctx,
+                force=False,
+                pending=(*leading, candidate_msg),
             ):
                 if isinstance(ev, CompactedEvent):
                     compacted = True
                     initial_usage = _add_usage(initial_usage, ev.usage)
                 yield ev
 
-            final_msg = user_msg if compacted else injected_msg
+            if compacted:
+                post_history = await self._active(session_id)
+                final_msg = apply_hook_additions(
+                    user_msg, results, (*post_history, *leading)
+                )
+            else:
+                final_msg = candidate_msg
+
             await self.store.append_messages(
-                session_id, [*leading, final_msg], workspace=ctx.workspace or None
+                session_id,
+                [*leading, final_msg],
+                workspace=ctx.workspace,
             )
             yield await self._emit(
                 session_id,
@@ -372,7 +442,7 @@ class AgentRunner:
             )
             async for ev in self._run_loop(
                 session_id,
-                opts,
+                workspace,
                 ctx,
                 skip_initial_compact=True,
                 initial_usage=initial_usage,
@@ -385,13 +455,14 @@ class AgentRunner:
         interaction_id: str,
         response: InteractionResponse,
         *,
-        options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
-        opts = options or self.default_options
-        ctx = context or RunContext(session_id=session_id)
+        ctx = context or RunContext()
 
         async with self.store.acquire_session(session_id):
+            session = await self.store.get_session(session_id)
+            workspace = await self._sync_workspace(session, ctx)
+
             pending = await self.store.get_pending(session_id, interaction_id)
             if pending is None:
                 raise ValueError(
@@ -423,7 +494,7 @@ class AgentRunner:
                         for tc in dangling
                     ]
                     async for ev in self._persist_tool_results(
-                        session_id, stopped_calls, opts
+                        session_id, stopped_calls
                     ):
                         yield ev
                 yield await self._emit(
@@ -437,7 +508,7 @@ class AgentRunner:
                     async for ev in self._run_tools(
                         session_id,
                         [call],
-                        opts,
+                        workspace,
                         ctx,
                         authorized=True,
                         assistant_message=last_assistant,
@@ -449,7 +520,7 @@ class AgentRunner:
                 else:
                     raw_answer = _interaction_answer(pending, response)
                     async for ev in self._persist_tool_results(
-                        session_id, [(call, raw_answer)], opts
+                        session_id, [(call, raw_answer)]
                     ):
                         yield ev
 
@@ -465,7 +536,11 @@ class AgentRunner:
             if remaining:
                 halted = False
                 async for ev in self._run_tools(
-                    session_id, remaining, opts, ctx, assistant_message=last_assistant
+                    session_id,
+                    remaining,
+                    workspace,
+                    ctx,
+                    assistant_message=last_assistant,
                 ):
                     halted = halted or isinstance(ev, _HALTING)
                     yield ev
@@ -483,7 +558,7 @@ class AgentRunner:
                 )
                 return
 
-            async for ev in self._run_loop(session_id, opts, ctx):
+            async for ev in self._run_loop(session_id, workspace, ctx):
                 yield ev
 
     async def _collect_result(
@@ -518,15 +593,14 @@ class AgentRunner:
     async def run_to_completion(
         self,
         session_id: str,
-        user_input: str | UserMessage,
+        user_input: str | UserMessage | Sequence[UserMessage] | None = None,
         *,
-        options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> RunResult:
-        ctx = context or RunContext(session_id=session_id)
+        ctx = context or RunContext()
         return await self._collect_result(
             session_id,
-            self.run(session_id, user_input, options=options, context=ctx),
+            self.run(session_id, user_input, context=ctx),
             ctx,
         )
 
@@ -536,15 +610,12 @@ class AgentRunner:
         interaction_id: str,
         response: InteractionResponse,
         *,
-        options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> RunResult:
-        ctx = context or RunContext(session_id=session_id)
+        ctx = context or RunContext()
         return await self._collect_result(
             session_id,
-            self.resume(
-                session_id, interaction_id, response, options=options, context=ctx
-            ),
+            self.resume(session_id, interaction_id, response, context=ctx),
             ctx,
         )
 
@@ -552,36 +623,36 @@ class AgentRunner:
         self,
         session_id: str,
         *,
-        options: RunOptions | None = None,
         context: RunContext | None = None,
     ) -> CompactedEvent | None:
         """Offline manual compaction entry point (bypasses token threshold)."""
+        ctx = context or RunContext()
         async with self.store.acquire_session(session_id):
-            ctx = context
-            if ctx is None:
-                session = await self.store.get_session(session_id)
-                ctx = RunContext(
-                    session_id=session_id,
-                    workspace=session.workspace if session is not None else "",
-                )
+            session = await self.store.get_session(session_id)
+            workspace = await self._sync_workspace(session, ctx)
             compacted: CompactedEvent | None = None
-            async for ev in self._compact(
-                session_id, options or self.default_options, ctx, force=True
-            ):
+            async for ev in self._compact(session_id, workspace, ctx, force=True):
                 if isinstance(ev, CompactedEvent):
                     compacted = ev
             return compacted
 
     # ── Shared helpers ──
 
+    async def _sync_workspace(
+        self, session: SessionRecord | None, ctx: RunContext
+    ) -> str:
+        workspace = _resolve_workspace(session, ctx)
+        if (
+            session is not None
+            and ctx.workspace is not None
+            and ctx.workspace != session.workspace
+        ):
+            await self.store.upsert_session(replace(session, workspace=ctx.workspace))
+        return workspace
+
     async def _emit(self, session_id: str, event: RuntimeEvent) -> RuntimeEvent:
         await self.observer.on_event(session_id, event)
         return event
-
-    async def _tools(self, opts: RunOptions) -> list[Tool]:
-        return await self.tools.get_tools(
-            enabled=opts.enabled_tools, disabled=opts.disabled_tools
-        )
 
     async def _active(self, session_id: str) -> list[Message]:
         return active_messages(await self.store.load_active_context(session_id))
@@ -590,6 +661,7 @@ class AgentRunner:
         self,
         event: HookEvent,
         session_id: str,
+        workspace: str,
         messages: Sequence[Message],
         ctx: RunContext,
         payload: dict[str, Any] | None = None,
@@ -597,26 +669,21 @@ class AgentRunner:
         return HookContext(
             event=event,
             session_id=session_id,
+            workspace=workspace,
             messages=tuple(messages),
-            payload={"workspace": ctx.workspace, **(payload or {})},
+            payload=dict(payload or {}),
             state=ctx.state,
         )
 
     def _build_request(
-        self, messages: Sequence[Message], tools: Sequence[Tool], opts: RunOptions
+        self, messages: Sequence[Message], tools: Sequence[Tool]
     ) -> ModelRequest:
-        return ModelRequest(
-            messages=tuple(messages),
-            system_prompt=opts.system_prompt,
-            tools=tuple(t.to_spec() for t in tools),
-            builtin_tools=opts.builtin_tools,
-            max_tokens=opts.max_tokens,
-            temperature=opts.temperature,
-            reasoning_effort=opts.reasoning_effort,
-            cache_control=opts.cache_control,
-            extra_body=opts.extra_body,
-            extra_headers=opts.extra_headers,
-            provider_options=opts.provider_options,
+        return self.model.resolve_request(
+            ModelRequest(
+                messages=tuple(messages),
+                system_prompt=self.system_prompt,
+                tools=tuple(t.to_spec() for t in tools),
+            )
         )
 
     async def _recover_stale_state(self, session_id: str) -> None:
@@ -643,7 +710,7 @@ class AgentRunner:
     async def _compact(
         self,
         session_id: str,
-        opts: RunOptions,
+        workspace: str,
         ctx: RunContext,
         *,
         force: bool,
@@ -659,9 +726,10 @@ class AgentRunner:
         yield await self._emit(
             session_id, CompactStartEvent(session_id=session_id, force=force)
         )
-        base_request = self._build_request((), await self._tools(opts), opts)
+        base_request = self._build_request((), await self.tools.get_tools())
+        cfg = self.config
         record = None
-        for attempt in range(opts.max_retries + 1):
+        for attempt in range(cfg.max_retries + 1):
             try:
                 record = await self.compactor.compact(
                     active, model=self.model, base_request=base_request, force=force
@@ -671,8 +739,8 @@ class AgentRunner:
                 await self.observer.on_error(session_id, exc)
                 if (
                     isinstance(exc, TransientModelError)
-                    and attempt < opts.max_retries
-                    and (delay := _compute_retry_delay(exc, opts, attempt + 1))
+                    and attempt < cfg.max_retries
+                    and (delay := _compute_retry_delay(exc, cfg, attempt + 1))
                     is not None
                 ):
                     if delay > 0:
@@ -683,13 +751,14 @@ class AgentRunner:
                 )
                 return
         if record is not None:
-            if self.context_injector is not None:
-                injected_carrier = await self.context_injector.inject(
-                    record.message,
-                    (),
-                    self._hook_ctx("UserPromptSubmit", session_id, (), ctx),
+            compact_results = await self.hooks.dispatch_collect(
+                self._hook_ctx("Compact", session_id, workspace, (), ctx)
+            )
+            if compact_results:
+                record = replace(
+                    record,
+                    message=apply_hook_additions(record.message, compact_results, ()),
                 )
-                record = replace(record, message=injected_carrier)
             await self.store.save_compaction(session_id, record)
             yield await self._emit(
                 session_id,
@@ -711,12 +780,13 @@ class AgentRunner:
     async def _run_loop(
         self,
         session_id: str,
-        opts: RunOptions,
+        workspace: str,
         ctx: RunContext,
         *,
         skip_initial_compact: bool = False,
         initial_usage: Usage | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
+        cfg = self.config
         tool_truncation_reminder: str | None = None
         retries = 0
         malformed_retried = False
@@ -726,7 +796,7 @@ class AgentRunner:
         last: AssistantMessage | None = None
         total_usage: Usage | None = initial_usage
 
-        for _ in range(opts.max_iterations):
+        for _ in range(cfg.max_iterations):
             if ctx.drain_token is not None and ctx.drain_token.is_draining:
                 yield await self._emit(
                     session_id, _turn_complete(session_id, last, total_usage)
@@ -735,12 +805,12 @@ class AgentRunner:
 
             if compact_due:
                 compact_due = False
-                async for ev in self._compact(session_id, opts, ctx, force=False):
+                async for ev in self._compact(session_id, workspace, ctx, force=False):
                     if isinstance(ev, CompactedEvent):
                         total_usage = _add_usage(total_usage, ev.usage)
                     yield ev
 
-            tools = await self._tools(opts)
+            tools = await self.tools.get_tools()
             messages = await self._active(session_id)
             if tool_truncation_reminder is not None:
                 messages.append(
@@ -748,7 +818,7 @@ class AgentRunner:
                         wrap_tag(REMINDER_TAG, tool_truncation_reminder)
                     )
                 )
-            request = self._build_request(messages, tools, opts)
+            request = self._build_request(messages, tools)
 
             await self.observer.on_model_start(session_id, request)
             text: list[str] = []
@@ -768,7 +838,9 @@ class AgentRunner:
                 await self.observer.on_error(session_id, err)
                 if not ptl_retried:
                     compacted = False
-                    async for ev in self._compact(session_id, opts, ctx, force=True):
+                    async for ev in self._compact(
+                        session_id, workspace, ctx, force=True
+                    ):
                         if isinstance(ev, CompactedEvent):
                             compacted = True
                             total_usage = _add_usage(total_usage, ev.usage)
@@ -783,8 +855,8 @@ class AgentRunner:
             except TransientModelError as err:
                 await self.observer.on_error(session_id, err)
                 if (
-                    retries < opts.max_retries
-                    and (delay := _compute_retry_delay(err, opts, retries + 1))
+                    retries < cfg.max_retries
+                    and (delay := _compute_retry_delay(err, cfg, retries + 1))
                     is not None
                 ):
                     retries += 1
@@ -825,11 +897,11 @@ class AgentRunner:
             await self.observer.on_model_end(session_id, completed)
 
             if completed.finish_reason == "length":
-                limit = _effective_output_limit(opts, completed)
+                limit = _effective_output_limit(request, completed)
                 if completed.tool_calls:
                     if tool_truncation_reminder is None:
                         tool_truncation_reminder = _render_limit_prompt(
-                            opts.tool_truncation_prompt, limit
+                            cfg.tool_truncation_prompt, limit
                         )
                         yield await self._emit(
                             session_id,
@@ -857,7 +929,7 @@ class AgentRunner:
                 continue_msg = UserMessage.synthetic(
                     wrap_tag(
                         REMINDER_TAG,
-                        _render_limit_prompt(opts.continue_prompt, limit),
+                        _render_limit_prompt(cfg.continue_prompt, limit),
                     )
                 )
                 await self.store.append_messages(session_id, [completed, continue_msg])
@@ -896,11 +968,13 @@ class AgentRunner:
                     )
                     yield await self._emit(session_id, interjection)
                     continue
+                active_now = await self._active(session_id)
                 stop = await self.hooks.dispatch_first(
                     self._hook_ctx(
                         "Stop",
                         session_id,
-                        await self._active(session_id),
+                        workspace,
+                        active_now,
                         ctx,
                         {"stop_hook_active": stop_hook_active},
                     )
@@ -913,7 +987,7 @@ class AgentRunner:
                         [UserMessage.synthetic(wrap_tag(REMINDER_TAG, reason))],
                     )
                     continue
-                reminders = _reminders([stop])
+                reminders = build_hook_reminders([stop], active_now)
                 if reminders:
                     stop_hook_active = True
                     await self.store.append_messages(session_id, reminders)
@@ -927,7 +1001,7 @@ class AgentRunner:
             async for ev in self._run_tools(
                 session_id,
                 completed.tool_calls,
-                opts,
+                workspace,
                 ctx,
                 assistant_message=completed,
                 total_usage=total_usage,
@@ -937,11 +1011,13 @@ class AgentRunner:
             if halted:
                 return
 
+            active_after_tools = await self._active(session_id)
             post = await self.hooks.dispatch_collect(
                 self._hook_ctx(
                     "PostToolUse",
                     session_id,
-                    await self._active(session_id),
+                    workspace,
+                    active_after_tools,
                     ctx,
                     {
                         "tool_calls": [
@@ -953,7 +1029,7 @@ class AgentRunner:
             )
             interjection = _drain_interjections(session_id, ctx)
             follow_ups = [
-                *_reminders(post),
+                *build_hook_reminders(post, active_after_tools),
                 *(interjection.messages if interjection is not None else ()),
             ]
             if follow_ups:
@@ -964,7 +1040,7 @@ class AgentRunner:
         yield await self._emit(
             session_id,
             ErrorEvent(
-                message=f"Reached max_iterations ({opts.max_iterations})",
+                message=f"Reached max_iterations ({cfg.max_iterations})",
                 code="max_iterations",
             ),
         )
@@ -978,15 +1054,14 @@ class AgentRunner:
         self,
         session_id: str,
         completed: Sequence[tuple[ToolCall, ToolResult]],
-        opts: RunOptions,
     ) -> AsyncIterator[RuntimeEvent]:
         if not completed:
             return
         truncated = await truncate_tool_batch(
             [(call.name, call.id, res) for call, res in completed],
-            tool_max_bytes=opts.tool_max_bytes,
-            round_max_bytes=opts.round_max_bytes,
-            sink=opts.overflow_sink,
+            tool_max_bytes=self.config.tool_max_bytes,
+            round_max_bytes=self.config.round_max_bytes,
+            sink=self.overflow_sink,
         )
         results = [
             _result_message(call, res)
@@ -1004,7 +1079,7 @@ class AgentRunner:
         self,
         session_id: str,
         calls: Sequence[ToolCall],
-        opts: RunOptions,
+        workspace: str,
         ctx: RunContext,
         *,
         authorized: bool = False,
@@ -1013,12 +1088,12 @@ class AgentRunner:
     ) -> AsyncIterator[RuntimeEvent]:
         """Execute a batch concurrently, persist results in call order, and emit
         RunPausedEvent for suspension or TurnEndEvent when user interaction halts the turn."""
-        tool_map = {t.name: t for t in await self._tools(opts)}
+        tool_map = {t.name: t for t in await self.tools.get_tools()}
         history = tuple(await self._active(session_id))
         queue: asyncio.Queue[RuntimeEvent | None] = asyncio.Queue()
         sem = (
-            asyncio.Semaphore(opts.max_tool_concurrency)
-            if opts.max_tool_concurrency is not None
+            asyncio.Semaphore(self.config.max_tool_concurrency)
+            if self.config.max_tool_concurrency is not None
             else None
         )
 
@@ -1035,14 +1110,19 @@ class AgentRunner:
 
         async def run_one(call: ToolCall) -> CallOutcome:
             if not authorized:
-                gate = await self._authorize(session_id, call, history, ctx, queue.put)
+                gate = await self._authorize(
+                    session_id, call, workspace, history, ctx, queue.put
+                )
                 if gate is not None:
                     return gate
             return await invoke_call(call)
 
         async def run_batched() -> list[CallOutcome]:
             gates = await asyncio.gather(
-                *(self._check_gate(session_id, c, history, ctx) for c in calls)
+                *(
+                    self._check_gate(session_id, c, workspace, history, ctx)
+                    for c in calls
+                )
             )
             outcomes: dict[int, CallOutcome] = {}
             approval_batch: list[tuple[int, ToolCall, _Ask]] = []
@@ -1137,7 +1217,7 @@ class AgentRunner:
             try:
                 if (
                     not authorized
-                    and opts.batch_tool_approvals
+                    and self.config.batch_tool_approvals
                     and self.interaction is not None
                 ):
                     return await run_batched()
@@ -1161,7 +1241,7 @@ class AgentRunner:
             if isinstance(out, _CallResult)
         ]
         async for ev in self._persist_tool_results(
-            session_id, [(call, out.result) for call, out in completed], opts
+            session_id, [(call, out.result) for call, out in completed]
         ):
             yield ev
 
@@ -1222,6 +1302,7 @@ class AgentRunner:
         self,
         session_id: str,
         call: ToolCall,
+        workspace: str,
         history: Sequence[Message],
         ctx: RunContext,
     ) -> _CallResult | _Ask | None:
@@ -1230,6 +1311,7 @@ class AgentRunner:
             self._hook_ctx(
                 "PreToolUse",
                 session_id,
+                workspace,
                 history,
                 ctx,
                 {
@@ -1293,12 +1375,13 @@ class AgentRunner:
         self,
         session_id: str,
         call: ToolCall,
+        workspace: str,
         history: Sequence[Message],
         ctx: RunContext,
         emit: Emit,
     ) -> CallOutcome | None:
         """Return None when the call may run, otherwise its final outcome."""
-        gate = await self._check_gate(session_id, call, history, ctx)
+        gate = await self._check_gate(session_id, call, workspace, history, ctx)
         match gate:
             case None:
                 return None

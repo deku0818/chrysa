@@ -8,7 +8,6 @@ import pytest
 from chrysa.compact import Compactor
 from chrysa.hooks import (
     CallableHook,
-    ContextInjector,
     HookAdditionalContext,
     HookBlock,
     HookContext,
@@ -32,7 +31,7 @@ from chrysa.llm import (
     TransientModelError,
 )
 from chrysa.observability import NullObserver
-from chrysa.runner import AgentRunner, DrainToken, Inbox, RunContext, RunOptions
+from chrysa.runner import AgentRunner, DrainToken, Inbox, RunContext, RunnerConfig
 from chrysa.stores import (
     InMemorySessionStore,
     InProcessSessionLock,
@@ -257,10 +256,10 @@ async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
     )
     runner = AgentRunner(
         model=model,
+        system_prompt="SYS-PREFIX",
         store=store,
         tools=[ping],
         compactor=compactor,
-        default_options=RunOptions(system_prompt="SYS-PREFIX"),
     )
 
     await runner.run_to_completion("t-ptl", "u1")
@@ -416,12 +415,12 @@ async def test_output_truncation_text_continuation_and_tool_call_rollback() -> N
                 finish_reason="length",
             ),
             ScriptedTurn(text="split cleanly", finish_reason="stop"),
-        ]
+        ],
+        max_tokens=8192,
     )
     res_tc = await AgentRunner(
         model=model_tc,
         store=store_tc,
-        default_options=RunOptions(max_tokens=8192),
     ).run_to_completion("t-trunc-tc", "write big file")
     assert any(
         isinstance(e, TurnRollbackEvent)
@@ -647,7 +646,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     store = InMemorySessionStore()
     runner = AgentRunner(model=model, store=store, tools=[step_tool])
     res = await runner.run_to_completion(
-        "t-inb", "start", context=RunContext(session_id="t-inb", inbox=inbox)
+        "t-inb", "start", context=RunContext(inbox=inbox)
     )
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "Included X!"
@@ -666,7 +665,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     model_drain = FakeModelClient([ScriptedTurn(text="never reached")])
     runner_d = AgentRunner(model=model_drain)
     res_d = await runner_d.run_to_completion(
-        "t-dr", "hi", context=RunContext(session_id="t-dr", drain_token=drain)
+        "t-dr", "hi", context=RunContext(drain_token=drain)
     )
     assert res_d.drained is True
     assert len(model_drain.requests) == 0
@@ -750,12 +749,13 @@ async def test_deny_authorizer_skips_execution() -> None:
 
 
 async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() -> None:
-    class _WsProvider:
-        key = "env"
-        tag = "env"
-
-        async def provide(self, ctx: HookContext) -> str | None:
-            return f"workspace: {ctx.payload.get('workspace', '')}"
+    hooks = HookRegistry()
+    hooks.register(
+        ("UserPromptSubmit", "Compact"),
+        lambda ctx: HookAdditionalContext(
+            f"workspace: {ctx.workspace}", tag="env", key="env"
+        ),
+    )
 
     store = InMemorySessionStore()
     model = FakeModelClient(
@@ -778,13 +778,15 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     runner = AgentRunner(
         model=model,
         store=store,
-        context_injector=ContextInjector([_WsProvider()]),
+        hooks=hooks,
         compactor=Compactor(threshold=0.8),
-        default_options=RunOptions(tool_truncation_prompt="LIMIT_REMINDER"),
+        config=RunnerConfig(tool_truncation_prompt="LIMIT_REMINDER"),
     )
-    ctx = RunContext(session_id="t-re", workspace="/repo/chrysa")
-    await runner.run_to_completion("t-re", "u1", context=ctx)
-    r2 = await runner.run_to_completion("t-re", "u2", context=ctx)
+    await runner.run_to_completion(
+        "t-re", "u1", context=RunContext(workspace="/repo/chrysa")
+    )
+    # Second run omits context: workspace must be automatically restored from SessionRecord.
+    r2 = await runner.run_to_completion("t-re", "u2")
     assert r2.assistant_message is not None
     assert text_content(r2.assistant_message) == "clean final"
 
@@ -814,7 +816,6 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
             ended.append(f"{call.id}:{result.meta.get('truncated', False)}")
 
     store = InMemorySessionStore()
-    channel = DurableInteractionChannel(store)
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -840,9 +841,9 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
         model=model,
         store=store,
         tools=[ask_user],
-        interaction=channel,
+        interaction="durable",
         observer=_Obs(),
-        default_options=RunOptions(tool_max_bytes=120),
+        config=RunnerConfig(tool_max_bytes=120),
     )
     r1 = await runner.run_to_completion("t-res-obs", "ask me")
     assert r1.paused is not None
@@ -1099,7 +1100,7 @@ async def test_transient_stream_error_retries_without_duplicating_user_message()
     model = _TransientOnce()
     runner = AgentRunner(
         model=model,
-        default_options=RunOptions(max_retries=2, retry_delay=0.0),
+        config=RunnerConfig(max_retries=2, retry_delay=0.0),
     )
     res = await runner.run_to_completion("t-transient", "hello")
     assert model.calls == 2
@@ -1177,7 +1178,7 @@ async def test_batch_tool_approvals_merges_and_applies_per_call_decisions() -> N
         tools=[run_cmd, safe_read],
         authorizer=_Auth(),
         interaction=channel,
-        default_options=RunOptions(batch_tool_approvals=True),
+        config=RunnerConfig(batch_tool_approvals=True),
     )
 
     seen_requests: list[PendingInteraction] = []
@@ -1330,7 +1331,7 @@ async def test_compaction_retries_transient_error() -> None:
         model=model,
         store=store,
         compactor=Compactor(threshold=0.5),
-        default_options=RunOptions(max_retries=1, retry_delay=0.0),
+        config=RunnerConfig(max_retries=1, retry_delay=0.0),
     )
     await runner.run_to_completion("t-retry-cmp", "u1")
     res = await runner.run_to_completion("t-retry-cmp", "u2")
@@ -1345,7 +1346,6 @@ async def test_compaction_retries_transient_error() -> None:
 
 async def test_resume_triggers_proactive_compaction_before_next_model_call() -> None:
     store = InMemorySessionStore()
-    channel = DurableInteractionChannel(store)
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -1373,7 +1373,7 @@ async def test_resume_triggers_proactive_compaction_before_next_model_call() -> 
         model=model,
         store=store,
         tools=[ask_user],
-        interaction=channel,
+        interaction="durable",
         compactor=Compactor(threshold=0.5),
     )
 
@@ -1405,22 +1405,16 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
     None
 ):
     store = InMemorySessionStore()
-    channel = DurableInteractionChannel(store)
     state = {"memory": "v1: initial"}
+    hooks = HookRegistry()
 
-    class _EnvProvider:
-        key = "env"
-        tag = "env"
+    @hooks.on("UserPromptSubmit", "Compact")
+    async def _env(ctx: HookContext):
+        return HookAdditionalContext("workspace: /proj", tag="env", key="env")
 
-        async def provide(self, ctx: HookContext) -> str | None:
-            return "workspace: /proj"
-
-    class _MemoryProvider:
-        key = "memory"
-        tag = "memory"
-
-        async def provide(self, ctx: HookContext) -> str | None:
-            return state["memory"]
+    @hooks.on("UserPromptSubmit", "Compact")
+    async def _mem(ctx: HookContext):
+        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -1449,8 +1443,8 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
         model=model,
         store=store,
         tools=[ask_user],
-        interaction=channel,
-        context_injector=ContextInjector([_EnvProvider(), _MemoryProvider()]),
+        interaction="durable",
+        hooks=hooks,
         compactor=Compactor(threshold=0.5),
     )
 
@@ -1499,14 +1493,16 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
 
 async def test_pre_append_compaction_counts_injected_user_message() -> None:
     store = InMemorySessionStore()
-    state = {"memory": "short"}
+    state = {"memory": "short", "oneshot": False}
+    hooks = HookRegistry()
 
-    class _MemoryProvider:
-        key = "memory"
-        tag = "memory"
+    @hooks.on("UserPromptSubmit", "Compact")
+    async def _mem(ctx: HookContext):
+        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
 
-        async def provide(self, ctx: HookContext) -> str | None:
-            return state["memory"]
+    @hooks.on("UserPromptSubmit")
+    def _once(ctx: HookContext):
+        return HookAdditionalContext("ONE_SHOT") if state["oneshot"] else None
 
     model = FakeModelClient(
         [
@@ -1519,7 +1515,7 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
     runner = AgentRunner(
         model=model,
         store=store,
-        context_injector=ContextInjector([_MemoryProvider()]),
+        hooks=hooks,
         compactor=Compactor(threshold=0.5),
     )
 
@@ -1527,6 +1523,7 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
     # Prior history is 35 tokens (< 50), but updated injected memory pushes
     # old history + injected user message over the 50-token threshold.
     state["memory"] = "x" * 90
+    state["oneshot"] = True
     res = await runner.run_to_completion("t-pending-size", "u2")
     assert res.assistant_message is not None
     assert text_content(res.assistant_message) == "r2"
@@ -1538,22 +1535,25 @@ async def test_pre_append_compaction_counts_injected_user_message() -> None:
         sent[0], include_injected=True
     )
     assert "<compact>" in text_content(sent[0], include_injected=True)
-    assert text_content(sent[1], include_injected=True) == "u2"
+    user_wire = text_content(sent[1], include_injected=True)
+    assert "<memory>" not in user_wire
+    assert "ONE_SHOT" in user_wire
+    assert text_content(sent[1]) == "u2"
 
     active = await store.load_active_context("t-pending-size")
     assert active.compaction is not None
     assert active.compaction.up_to_seq == 2
     assert [s.seq for s in active.tail] == [3, 4]
-    assert text_content(active.tail[0].message, include_injected=True) == "u2"
+    assert text_content(active.tail[0].message) == "u2"
 
 
-def test_run_options_defaults_and_validation() -> None:
-    opts = RunOptions()
-    assert opts.max_iterations == 500
-    assert opts.max_retries == 3
-    assert opts.retry_delay == 1.0
-    assert opts.retry_max_delay == 30.0
-    assert opts.max_tool_concurrency == 8
+def test_runner_config_defaults_and_validation() -> None:
+    cfg = RunnerConfig()
+    assert cfg.max_iterations == 500
+    assert cfg.max_retries == 3
+    assert cfg.retry_delay == 1.0
+    assert cfg.retry_max_delay == 30.0
+    assert cfg.max_tool_concurrency == 8
 
     for bad_kwargs in (
         {"max_iterations": 0},
@@ -1564,7 +1564,98 @@ def test_run_options_defaults_and_validation() -> None:
         {"max_tool_concurrency": -2},
     ):
         with pytest.raises(ValueError):
-            RunOptions(**bad_kwargs)  # type: ignore[arg-type]
+            RunnerConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+
+async def test_runner_override_and_workspace_persistence() -> None:
+    @tool
+    def read_file() -> str:
+        return "read-ok"
+
+    @tool
+    def write_file() -> str:
+        return "write-ok"
+
+    seen_events: list[str] = []
+
+    class _Obs(NullObserver):
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        async def on_model_start(self, session_id: str, request) -> None:
+            seen_events.append(f"{self._tag}:{session_id}")
+
+    store = InMemorySessionStore()
+    hooks = HookRegistry()
+    seen_workspaces: list[tuple[str, str]] = []
+
+    @hooks.on("SessionStart", "UserPromptSubmit", "Compact", "Stop")
+    def _track_ws(ctx: HookContext):
+        seen_workspaces.append((ctx.event, ctx.workspace))
+        return None
+
+    m_base = FakeModelClient(
+        [
+            ScriptedTurn(text="base-1"),
+            ScriptedTurn(text="compact-summary"),
+            ScriptedTurn(text="override-2"),
+        ],
+        max_tokens=4096,
+        context_window=100_000,
+    )
+    base_runner = AgentRunner(
+        m_base,
+        system_prompt="BASE_SYS",
+        tools=[read_file, write_file],
+        store=store,
+        hooks=hooks,
+        compactor=Compactor(threshold=0.8),
+        interaction="durable",
+        observer=[_Obs("o1"), _Obs("o2")],
+    )
+
+    await base_runner.run_to_completion(
+        "s-ov", "hello", context=RunContext(workspace="/ws/one")
+    )
+    assert [t.name for t in m_base.requests[0].tools] == ["read_file", "write_file"]
+    assert m_base.requests[0].system_prompt == "BASE_SYS"
+    assert m_base.requests[0].max_tokens == 4096
+    assert seen_events == ["o1:s-ov", "o2:s-ov"]
+
+    await base_runner.compact("s-ov")
+
+    readonly = base_runner.override(
+        model=m_base.with_options(max_tokens=1024),
+        system_prompt=None,
+        tools=base_runner.tools.filter(enabled=("read_file",)),
+    )
+    assert base_runner.system_prompt == "BASE_SYS"
+    await readonly.run_to_completion("s-ov", "check")
+    assert m_base.requests[2].system_prompt is None
+    assert m_base.requests[2].max_tokens == 1024
+    assert [t.name for t in m_base.requests[2].tools] == ["read_file"]
+    assert seen_workspaces == [
+        ("SessionStart", "/ws/one"),
+        ("UserPromptSubmit", "/ws/one"),
+        ("Stop", "/ws/one"),
+        ("Compact", "/ws/one"),
+        ("UserPromptSubmit", "/ws/one"),
+        ("Stop", "/ws/one"),
+    ]
+
+    other_store = InMemorySessionStore()
+    rebound = base_runner.override(store=other_store)
+    assert isinstance(rebound.interaction, DurableInteractionChannel)
+    assert rebound.interaction._store is other_store
+
+    block_hooks = HookRegistry()
+    block_hooks.register("UserPromptSubmit", lambda ctx: HookBlock("denied"))
+    blocked_runner = base_runner.override(hooks=block_hooks)
+    await blocked_runner.run_to_completion(
+        "s-ov", "blocked-turn", context=RunContext(workspace="/ws/must-not-persist")
+    )
+    saved_session = await store.get_session("s-ov")
+    assert saved_session is not None and saved_session.workspace == "/ws/one"
 
 
 async def test_store_session_lock_across_runners_pause_resume_and_compact() -> None:
@@ -1666,9 +1757,7 @@ async def test_rate_limit_backoff_and_retry_after_cap_abort() -> None:
     )
     res = await AgentRunner(
         model=model_ok,
-        default_options=RunOptions(
-            max_retries=3, retry_delay=0.02, retry_max_delay=0.05
-        ),
+        config=RunnerConfig(max_retries=3, retry_delay=0.02, retry_max_delay=0.05),
     ).run_to_completion("t-rl-ok", "hi")
     assert res.assistant_message and text_content(res.assistant_message) == "recovered"
     rollbacks = [e for e in res.events if isinstance(e, TurnRollbackEvent)]
@@ -1688,7 +1777,7 @@ async def test_rate_limit_backoff_and_retry_after_cap_abort() -> None:
     )
     runner_cap = AgentRunner(
         model=model_too_long,
-        default_options=RunOptions(max_retries=3, retry_max_delay=5.0),
+        config=RunnerConfig(max_retries=3, retry_max_delay=5.0),
     )
     with pytest.raises(RateLimitError):
         await runner_cap.run_to_completion("t-rl-abort", "hi")
@@ -1732,7 +1821,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
         model=m_cap,
         tools=[work],
         observer=_Obs(),
-        default_options=RunOptions(max_tool_concurrency=2),
+        config=RunnerConfig(max_tool_concurrency=2),
     ).run_to_completion("t-sem", "fanout")
     assert peak == 2
     assert len([e for e in res_cap.events if isinstance(e, ToolCallStartEvent)]) == 6
@@ -1761,7 +1850,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
         tools=[work],
         authorizer=_AskFirst(),
         interaction=channel,
-        default_options=RunOptions(max_tool_concurrency=1),
+        config=RunnerConfig(max_tool_concurrency=1),
     )
     async for ev in r_appr.run("t-sem-appr", "go"):
         if isinstance(ev, InteractionRequestedEvent):

@@ -2,6 +2,7 @@ from chrysa.hooks.dispatch import (
     HOOK_PROTOCOL_VERSION,
     CallableHook,
     HookExecutor,
+    HookFn,
     HookRegistry,
     HttpHook,
     ShellHook,
@@ -9,8 +10,9 @@ from chrysa.hooks.dispatch import (
 )
 from chrysa.hooks.inject import (
     CTX_DIGEST_KEY,
-    ContextInjector,
-    ContextProvider,
+    apply_hook_additions,
+    build_hook_reminders,
+    latest_ctx_digest,
 )
 from chrysa.hooks.schema import (
     TOOL_FILTERED_EVENTS,
@@ -26,16 +28,18 @@ __all__ = [
     "HOOK_PROTOCOL_VERSION",
     "TOOL_FILTERED_EVENTS",
     "CallableHook",
-    "ContextInjector",
-    "ContextProvider",
     "HookAdditionalContext",
     "HookBlock",
     "HookContext",
     "HookEvent",
     "HookExecutor",
+    "HookFn",
     "HookRegistry",
     "HookResult",
     "HttpHook",
     "ShellHook",
+    "apply_hook_additions",
+    "build_hook_reminders",
+    "latest_ctx_digest",
     "parse_wire_output",
 ]

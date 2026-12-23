@@ -5,7 +5,6 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from chrysa.tools.truncation import OverflowSink
 from chrysa.types.events import RuntimeEvent
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import AssistantMessage, Usage, UserMessage
@@ -65,8 +64,7 @@ class Inbox:
 
 @dataclass
 class RunContext:
-    session_id: str
-    workspace: str = ""
+    workspace: str | None = None
     tool_args: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     inbox: Inbox | None = None
@@ -74,29 +72,17 @@ class RunContext:
 
 
 @dataclass(frozen=True)
-class RunOptions:
-    system_prompt: str | None = None
+class RunnerConfig:
     max_iterations: int = 500
     max_retries: int = 3
     retry_delay: float = 1.0
     retry_max_delay: float = 30.0
     max_tool_concurrency: int | None = 8
-    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
-    tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
     tool_max_bytes: int = 64_000
     round_max_bytes: int | None = 200_000
-    overflow_sink: OverflowSink | None = None
-    cache_control: dict[str, Any] | None = None
-    builtin_tools: tuple[dict[str, Any], ...] = ()
-    max_tokens: int | None = None
-    temperature: float | None = None
-    reasoning_effort: str | None = None
-    extra_body: dict[str, Any] = field(default_factory=dict)
-    extra_headers: dict[str, str] = field(default_factory=dict)
-    provider_options: dict[str, Any] = field(default_factory=dict)
-    enabled_tools: tuple[str, ...] | None = None
-    disabled_tools: tuple[str, ...] | None = None
     batch_tool_approvals: bool = False
+    continue_prompt: str = DEFAULT_CONTINUE_PROMPT
+    tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
 
     def __post_init__(self) -> None:
         if self.max_iterations <= 0:

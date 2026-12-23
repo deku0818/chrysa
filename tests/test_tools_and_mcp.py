@@ -92,6 +92,10 @@ async def test_tool_registry_sources_dedup_and_filtering() -> None:
     filtered = await reg.get_tools(enabled=["t2", "t3"], disabled=["t3"])
     assert [t.name for t in filtered] == ["t2"]
 
+    view = reg.filter(enabled=["t1", "t2"]).filter(disabled=["t1"])
+    assert [t.name for t in await view.get_tools()] == ["t2"]
+    assert [t.name for t in await reg.get_tools()] == ["t1", "t2", "t3"]
+
     assert reg.unregister_tool("t1") is True
     assert reg.unregister_tool("t1") is False
     after_unreg = await reg.get_tools()

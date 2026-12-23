@@ -1,37 +1,21 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import Protocol, runtime_checkable
+from typing import Any
 
-from chrysa.hooks.schema import HookContext
+from chrysa.hooks.schema import HookAdditionalContext, HookResult
 from chrysa.types.messages import Message, TextBlock, UserMessage
-from chrysa.types.xml import render_tagged
 
 CTX_DIGEST_KEY = "ctx_digest"
-
-
-@runtime_checkable
-class ContextProvider(Protocol):
-    """Source of one state-tracked injected context block.
-
-    Injected only when unseen or changed; its digest is carried forward in
-    ``meta["ctx_digest"]``. A transient ``None`` or whitespace-only result
-    keeps the previous digest so unchanged blocks are not re-sent on recovery.
-    """
-
-    key: str
-    tag: str | None
-
-    async def provide(self, ctx: HookContext) -> str | None: ...
 
 
 def _hash_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def _latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
+def latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
     for msg in reversed(messages):
         digest = msg.meta.get(CTX_DIGEST_KEY)
         if isinstance(digest, dict):
@@ -39,42 +23,66 @@ def _latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
     return {}
 
 
-class ContextInjector:
-    """Cache-friendly incremental context injector over ContextProviders."""
+def _collect_additions(
+    results: Iterable[HookResult],
+    history: Sequence[Message],
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, str], bool]:
+    prev_digest = latest_ctx_digest(history)
+    new_digest = dict(prev_digest)
+    has_stateful = bool(prev_digest)
+    items: list[tuple[str, dict[str, Any]]] = []
 
-    def __init__(self, providers: Sequence[ContextProvider] = ()) -> None:
-        self._providers: list[ContextProvider] = list(providers)
-
-    def register(self, provider: ContextProvider) -> None:
-        self._providers.append(provider)
-
-    async def inject(
-        self,
-        message: UserMessage,
-        history: Sequence[Message],
-        ctx: HookContext,
-    ) -> UserMessage:
-        if not self._providers:
-            return message
-
-        prev_digest = _latest_ctx_digest(history)
-        new_digest = dict(prev_digest)
-        blocks: list[TextBlock] = []
-
-        for provider in self._providers:
-            content = await provider.provide(ctx)
-            if content is None or not content.strip():
+    for res in results:
+        if not isinstance(res, HookAdditionalContext) or not res.text.strip():
+            continue
+        if res.key:
+            has_stateful = True
+            digest = _hash_text(res.text)
+            if new_digest.get(res.key) == digest:
                 continue
-            digest = _hash_text(content)
-            if prev_digest.get(provider.key) == digest:
-                continue
-            new_digest[provider.key] = digest
-            blocks.append(TextBlock(render_tagged(provider.tag, content)))
+            new_digest[res.key] = digest
+        if rendered := res.render():
+            items.append((rendered, res.meta))
 
-        if not blocks and not new_digest:
-            return message
-        return replace(
-            message,
-            injected=(*blocks, *message.injected),
-            meta={**message.meta, CTX_DIGEST_KEY: new_digest},
-        )
+    return items, new_digest, has_stateful
+
+
+def apply_hook_additions(
+    message: UserMessage,
+    results: Iterable[HookResult],
+    history: Sequence[Message] = (),
+) -> UserMessage:
+    """Prepend rendered HookAdditionalContext blocks onto a UserMessage with
+    optional ``key``-based incremental SHA-256 deduplication."""
+    items, new_digest, has_stateful = _collect_additions(results, history)
+    keep_digest = has_stateful and bool(new_digest)
+    if not items and not keep_digest:
+        return message
+    meta = dict(message.meta)
+    for _, item_meta in items:
+        if item_meta:
+            meta.update(item_meta)
+    if keep_digest:
+        meta[CTX_DIGEST_KEY] = new_digest
+    blocks = tuple(TextBlock(text) for text, _ in items)
+    return replace(
+        message,
+        injected=(*blocks, *message.injected),
+        meta=meta,
+    )
+
+
+def build_hook_reminders(
+    results: Iterable[HookResult],
+    history: Sequence[Message] = (),
+) -> list[UserMessage]:
+    """Convert HookAdditionalContext items from PostToolUse / Stop into
+    synthetic UserMessages, honoring ``key`` deduplication when present."""
+    items, new_digest, _ = _collect_additions(results, history)
+    if not items:
+        return []
+    messages = [UserMessage.synthetic(text, meta) for text, meta in items]
+    if new_digest and new_digest != latest_ctx_digest(history):
+        last = messages[-1]
+        messages[-1] = replace(last, meta={**last.meta, CTX_DIGEST_KEY: new_digest})
+    return messages

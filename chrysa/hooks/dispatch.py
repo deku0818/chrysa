@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import httpx
 
@@ -18,8 +18,12 @@ from chrysa.hooks.schema import (
     HookResult,
 )
 from chrysa.types.messages import Message, text_content
+from chrysa.types.xml import REMINDER_TAG
 
 HOOK_PROTOCOL_VERSION = 1
+
+HookFn: TypeAlias = Callable[[HookContext], Awaitable[HookResult] | HookResult]
+HookFnT = TypeVar("HookFnT", bound=HookFn)
 
 
 @runtime_checkable
@@ -39,6 +43,7 @@ def _build_wire_input(ctx: HookContext, *, tail_limit: int = 10) -> dict[str, An
         "version": HOOK_PROTOCOL_VERSION,
         "event": ctx.event,
         "session_id": ctx.session_id,
+        "workspace": ctx.workspace,
         "payload": ctx.payload,
         "messages_tail": _serialize_tail(ctx.messages, limit=tail_limit),
     }
@@ -49,14 +54,19 @@ def parse_wire_output(raw: dict[str, Any]) -> HookResult:
         return HookBlock(reason=str(raw.get("stopReason") or raw.get("reason") or ""))
     additional = raw.get("additionalContext")
     if isinstance(additional, str) and additional:
-        return HookAdditionalContext(text=additional)
+        tag = (
+            raw["tag"]
+            if "tag" in raw and (raw["tag"] is None or isinstance(raw["tag"], str))
+            else REMINDER_TAG
+        )
+        raw_key = raw.get("key")
+        key = raw_key if isinstance(raw_key, str) and raw_key else None
+        return HookAdditionalContext(text=additional, tag=tag, key=key)
     return None
 
 
 class CallableHook:
-    def __init__(
-        self, fn: Callable[[HookContext], Awaitable[HookResult] | HookResult]
-    ) -> None:
+    def __init__(self, fn: HookFn) -> None:
         self._fn = fn
 
     async def execute(self, ctx: HookContext) -> HookResult:
@@ -154,19 +164,37 @@ class HookRegistry:
 
     def register(
         self,
-        event: HookEvent,
-        executor: HookExecutor
-        | Callable[[HookContext], Awaitable[HookResult] | HookResult],
+        event: HookEvent | Sequence[HookEvent],
+        executor: HookExecutor | HookFn,
         *,
         matcher: str | None = None,
     ) -> None:
+        events: tuple[HookEvent, ...] = (
+            (event,) if isinstance(event, str) else tuple(event)
+        )
+        if not events:
+            raise ValueError("At least one HookEvent is required")
         wrapped = (
             executor if isinstance(executor, HookExecutor) else CallableHook(executor)
         )
         pattern = re.compile(matcher) if matcher else None
-        self._hooks.setdefault(event, []).append(
-            _RegisteredHook(executor=wrapped, pattern=pattern)
-        )
+        reg = _RegisteredHook(executor=wrapped, pattern=pattern)
+        for ev in events:
+            self._hooks.setdefault(ev, []).append(reg)
+
+    def on(
+        self,
+        *events: HookEvent,
+        matcher: str | None = None,
+    ) -> Callable[[HookFnT], HookFnT]:
+        if not events:
+            raise ValueError("At least one HookEvent is required")
+
+        def decorator(fn: HookFnT) -> HookFnT:
+            self.register(events, fn, matcher=matcher)
+            return fn
+
+        return decorator
 
     def _matching(self, ctx: HookContext) -> list[HookExecutor]:
         return [e.executor for e in self._hooks.get(ctx.event, ()) if _matches(e, ctx)]

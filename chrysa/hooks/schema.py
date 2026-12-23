@@ -9,6 +9,7 @@ from chrysa.types.xml import REMINDER_TAG, render_tagged
 HookEvent: TypeAlias = Literal[
     "SessionStart",
     "UserPromptSubmit",
+    "Compact",
     "PreToolUse",
     "PostToolUse",
     "Stop",
@@ -21,6 +22,7 @@ TOOL_FILTERED_EVENTS: frozenset[HookEvent] = frozenset({"PreToolUse", "PostToolU
 class HookContext:
     event: HookEvent
     session_id: str
+    workspace: str = ""
     messages: tuple[Message, ...] = ()
     payload: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
@@ -35,6 +37,7 @@ class HookBlock:
 class HookAdditionalContext:
     text: str
     tag: str | None = REMINDER_TAG
+    key: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     def render(self) -> str:

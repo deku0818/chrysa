@@ -4,7 +4,7 @@ from chrysa.runner.config import (
     DrainToken,
     Inbox,
     RunContext,
-    RunOptions,
+    RunnerConfig,
     RunResult,
 )
 from chrysa.runner.engine import AgentRunner
@@ -16,6 +16,6 @@ __all__ = [
     "DrainToken",
     "Inbox",
     "RunContext",
-    "RunOptions",
     "RunResult",
+    "RunnerConfig",
 ]

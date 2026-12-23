@@ -38,7 +38,12 @@ def add(a: int, b: int) -> int:
 async def main() -> None:
     model = AnyLLMClient(provider="openai", model="gpt-5")
     async with SqliteSessionStore("sessions.db") as store:
-        runner = AgentRunner(model=model, store=store, tools=[add])
+        runner = AgentRunner(
+            model,
+            system_prompt="你是一个简洁准确的助手。",
+            store=store,
+            tools=[add],
+        )
         result = await runner.run_to_completion("session-1", "19 + 23 等于多少？")
         print(result.assistant_message)
 
@@ -50,5 +55,5 @@ asyncio.run(main())
 ```bash
 uv sync --all-extras --all-groups
 uv run ruff check .
-uv run pytest
+uv run --all-extras pytest
 ```

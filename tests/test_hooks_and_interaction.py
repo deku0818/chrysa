@@ -3,14 +3,17 @@ from __future__ import annotations
 import asyncio
 import sys
 
+import pytest
+
 from chrysa.hooks import (
     CTX_DIGEST_KEY,
-    ContextInjector,
     HookAdditionalContext,
     HookBlock,
     HookContext,
     HookRegistry,
     ShellHook,
+    apply_hook_additions,
+    build_hook_reminders,
     parse_wire_output,
 )
 from chrysa.interaction import (
@@ -20,16 +23,20 @@ from chrysa.interaction import (
     PendingInteraction,
 )
 from chrysa.observability import CompositeObserver, NullObserver
-from chrysa.types import TextBlock, TurnStartEvent, UserMessage
+from chrysa.types import TextBlock, TurnStartEvent, UserMessage, text_content
 
 
-async def test_hook_registry_matcher_and_shell_hook() -> None:
+async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
     reg = HookRegistry()
-    reg.register(
-        "PreToolUse",
-        lambda ctx: HookBlock(reason=f"blocked {ctx.payload['tool_name']}"),
-        matcher=r"^bash$",
-    )
+
+    @reg.on("PreToolUse", matcher=r"^bash$")
+    def _block_bash(ctx: HookContext):
+        return HookBlock(reason=f"blocked {ctx.payload['tool_name']}")
+
+    with pytest.raises(ValueError):
+        reg.register((), lambda ctx: None)
+    with pytest.raises(ValueError):
+        reg.on()
 
     hit = await reg.dispatch_first(
         HookContext(event="PreToolUse", session_id="t1", payload={"tool_name": "bash"})
@@ -47,12 +54,22 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
             "-c",
             (
                 "import json, sys; data = json.load(sys.stdin); "
-                'print(json.dumps({"decision": "allow", "additionalContext": "from-shell:" + data["event"]}))'
+                'print(json.dumps({"decision": "allow", '
+                '"additionalContext": data["event"] + ":" + data["workspace"], '
+                '"tag": "env", "key": "env"}))'
             ),
         ]
     )
-    res = await shell.execute(HookContext(event="UserPromptSubmit", session_id="t1"))
-    assert res == HookAdditionalContext(text="from-shell:UserPromptSubmit")
+    res = await shell.execute(
+        HookContext(event="UserPromptSubmit", session_id="t1", workspace="/repo")
+    )
+    assert res == HookAdditionalContext(
+        text="UserPromptSubmit:/repo", tag="env", key="env"
+    )
+
+    assert parse_wire_output(
+        {"additionalContext": "plain", "tag": None}
+    ) == HookAdditionalContext(text="plain", tag=None, key=None)
 
     assert parse_wire_output({"decision": "block", "stopReason": "nope"}) == HookBlock(
         reason="nope"
@@ -67,27 +84,24 @@ async def test_hook_registry_matcher_and_shell_hook() -> None:
     )
 
 
-async def test_context_injector_xml_state_and_transient_none() -> None:
+async def test_hook_stateful_digest_and_transient_none() -> None:
     current: dict[str, str | None] = {"env": "workspace: /a", "memory": "pref: concise"}
+    hooks = HookRegistry()
 
-    class _EnvProvider:
-        key = "env"
-        tag = "env"
+    @hooks.on("UserPromptSubmit", "Compact")
+    async def _env(ctx: HookContext):
+        val = current["env"]
+        return HookAdditionalContext(val, tag="env", key="env") if val else None
 
-        async def provide(self, ctx: HookContext) -> str | None:
-            return current["env"]
+    @hooks.on("UserPromptSubmit", "Compact")
+    async def _mem(ctx: HookContext):
+        val = current["memory"]
+        return HookAdditionalContext(val, tag="memory", key="memory") if val else None
 
-    class _MemoryProvider:
-        key = "memory"
-        tag = "memory"
+    ctx = HookContext(event="UserPromptSubmit", session_id="t1", workspace="/a")
 
-        async def provide(self, ctx: HookContext) -> str | None:
-            return current["memory"]
-
-    injector = ContextInjector([_EnvProvider(), _MemoryProvider()])
-    ctx = HookContext(event="UserPromptSubmit", session_id="t1")
-
-    m1 = await injector.inject(UserMessage.from_content("first"), [], ctx)
+    r1 = await hooks.dispatch_collect(ctx)
+    m1 = apply_hook_additions(UserMessage.from_content("first"), r1, [])
     assert m1.content == (TextBlock("first"),)
     assert m1.injected == (
         TextBlock("<env>\nworkspace: /a\n</env>"),
@@ -101,30 +115,48 @@ async def test_context_injector_xml_state_and_transient_none() -> None:
     assert "env" in m1.meta[CTX_DIGEST_KEY]
     assert "memory" in m1.meta[CTX_DIGEST_KEY]
 
-    m2 = await injector.inject(UserMessage.from_content("second"), [m1], ctx)
+    r2 = await hooks.dispatch_collect(ctx)
+    m2 = apply_hook_additions(UserMessage.from_content("second"), r2, [m1])
     assert m2.content == (TextBlock("second"),)
     assert m2.injected == ()
     assert m2.meta[CTX_DIGEST_KEY] == m1.meta[CTX_DIGEST_KEY]
 
     current["env"] = "   "
     current["memory"] = "pref: detailed"
-    m3 = await injector.inject(UserMessage.from_content("third"), [m1, m2], ctx)
+    r3 = await hooks.dispatch_collect(ctx)
+    m3 = apply_hook_additions(UserMessage.from_content("third"), r3, [m1, m2])
     assert m3.content == (TextBlock("third"),)
     assert m3.injected == (TextBlock("<memory>\npref: detailed\n</memory>"),)
     assert m3.meta[CTX_DIGEST_KEY]["env"] == m1.meta[CTX_DIGEST_KEY]["env"]
     assert m3.meta[CTX_DIGEST_KEY]["memory"] != m1.meta[CTX_DIGEST_KEY]["memory"]
 
     current["env"] = "workspace: /a"
-    m4 = await injector.inject(UserMessage.from_content("fourth"), [m1, m2, m3], ctx)
+    r4 = await hooks.dispatch_collect(ctx)
+    m4 = apply_hook_additions(UserMessage.from_content("fourth"), r4, [m1, m2, m3])
     assert m4.content == (TextBlock("fourth"),)
     assert m4.injected == ()
 
-    m5 = await injector.inject(UserMessage.from_content("fifth"), [], ctx)
+    compact_ctx = HookContext(event="Compact", session_id="t1", workspace="/a")
+    rc = await hooks.dispatch_collect(compact_ctx)
+    m5 = apply_hook_additions(UserMessage.from_content("fifth"), rc, [])
     assert m5.content == (TextBlock("fifth"),)
     assert m5.injected == (
         TextBlock("<env>\nworkspace: /a\n</env>"),
         TextBlock("<memory>\npref: detailed\n</memory>"),
     )
+
+    rem1 = build_hook_reminders(
+        [HookAdditionalContext("branch: main", tag="git", key="git")], [m5]
+    )
+    assert len(rem1) == 1
+    assert "<git>\nbranch: main\n</git>" in text_content(rem1[0], include_injected=True)
+    assert "git" in rem1[0].meta[CTX_DIGEST_KEY]
+    assert "env" in rem1[0].meta[CTX_DIGEST_KEY]
+
+    rem2 = build_hook_reminders(
+        [HookAdditionalContext("branch: main", tag="git", key="git")], [m5, *rem1]
+    )
+    assert rem2 == []
 
 
 async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
@@ -185,24 +217,25 @@ async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
     assert results == [HookBlock("nope")]
 
 
-async def test_context_injector_preserves_existing_injected_blocks() -> None:
-    class _EnvProvider:
-        key = "env"
-        tag = "env"
-
-        async def provide(self, ctx: HookContext) -> str | None:
-            return "workspace: /proj"
-
-    injector = ContextInjector([_EnvProvider()])
-    ctx = HookContext(event="UserPromptSubmit", session_id="t1")
+async def test_apply_hook_additions_preserves_existing_injected_blocks() -> None:
+    hooks = HookRegistry()
+    hooks.register(
+        ("UserPromptSubmit", "Compact"),
+        lambda ctx: HookAdditionalContext(
+            f"workspace: {ctx.workspace}", tag="env", key="env"
+        ),
+    )
+    ctx = HookContext(event="UserPromptSubmit", session_id="t1", workspace="/proj")
     base = UserMessage.from_content(
         "hi", injected="<attached-file>a.txt</attached-file>"
     )
-    first = await injector.inject(base, [], ctx)
+    first = apply_hook_additions(base, await hooks.dispatch_collect(ctx), [])
     assert [b.text for b in first.injected if isinstance(b, TextBlock)] == [
         "<env>\nworkspace: /proj\n</env>",
         "<attached-file>a.txt</attached-file>",
     ]
 
-    second = await injector.inject(UserMessage.from_content("next"), [first], ctx)
+    second = apply_hook_additions(
+        UserMessage.from_content("next"), await hooks.dispatch_collect(ctx), [first]
+    )
     assert second.injected == ()
