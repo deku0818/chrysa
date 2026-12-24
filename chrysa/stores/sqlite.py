@@ -12,10 +12,10 @@ from chrysa.stores._sql import (
     SqlConnection,
     SqlKVStore,
     SqlSessionStore,
-    TableSchema,
     kv_schema,
     session_schemas,
 )
+from chrysa.stores.base import TableSchema
 from chrysa.stores.codec import PayloadCodec
 from chrysa.stores.lock import SessionLock
 

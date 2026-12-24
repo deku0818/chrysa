@@ -56,9 +56,6 @@ class FileSessionStore(BaseSessionStore):
         self.root_dir = Path(root_dir)
         self._io_lock = InProcessSessionLock(wait=True)
 
-    async def setup(self) -> None:
-        await asyncio.to_thread(self.root_dir.mkdir, parents=True, exist_ok=True)
-
     async def get_session(self, session_id: str) -> SessionRecord | None:
         return await self._locked(session_id, self._read_session)
 
@@ -137,6 +134,9 @@ class FileSessionStore(BaseSessionStore):
     ) -> bool:
         return await self._locked(session_id, self._clear_pending, interaction_id)
 
+    async def setup(self) -> None:
+        await asyncio.to_thread(self.root_dir.mkdir, parents=True, exist_ok=True)
+
     async def _load_projected(
         self, session_id: str
     ) -> tuple[int, list[ProjectedMessage]]:
@@ -198,13 +198,13 @@ class FileSessionStore(BaseSessionStore):
 
     def _upsert_session(self, session_id: str, record: SessionRecord) -> None:
         existing = self._read_session(session_id)
-        actual_count = _count_jsonl(self._path(session_id, "messages.jsonl"))
+        count = _count_jsonl(self._path(session_id, "messages.jsonl"))
         self._write_session(
             session_id,
             replace(
                 record,
                 created_at=existing.created_at if existing else record.created_at,
-                message_count=actual_count,
+                message_count=count,
             ),
         )
 
@@ -259,7 +259,21 @@ class FileSessionStore(BaseSessionStore):
                 for s in appended
             ),
         )
+        self._append_projected_index(session_id, appended)
+        self._write_session(
+            session_id,
+            replace(
+                session,
+                workspace=session.workspace if workspace is None else workspace,
+                updated_at=now,
+                message_count=len(rows) + len(appended),
+            ),
+        )
+        return appended
 
+    def _append_projected_index(
+        self, session_id: str, appended: Sequence[StoredMessage]
+    ) -> None:
         initial_turn_seq = (
             next(
                 (
@@ -284,17 +298,6 @@ class FileSessionStore(BaseSessionStore):
                     for e in projected
                 ),
             )
-
-        self._write_session(
-            session_id,
-            replace(
-                session,
-                workspace=session.workspace if workspace is None else workspace,
-                updated_at=now,
-                message_count=len(rows) + len(appended),
-            ),
-        )
-        return appended
 
     def _get_messages(
         self,
@@ -388,12 +391,13 @@ class FileSessionStore(BaseSessionStore):
         return self._unpack(PendingInteraction, packed) if packed else None
 
     def _list_pending(self, session_id: str) -> list[PendingInteraction]:
-        items: list[PendingInteraction] = [
-            self._unpack(PendingInteraction, val)
-            for val in self._read_pending(session_id).values()
-        ]
-        items.sort(key=lambda p: (p.created_at, p.interaction_id))
-        return items
+        return sorted(
+            (
+                self._unpack(PendingInteraction, val)
+                for val in self._read_pending(session_id).values()
+            ),
+            key=lambda p: (p.created_at, p.interaction_id),
+        )
 
     def _clear_pending(self, session_id: str, interaction_id: str | None) -> bool:
         items = self._read_pending(session_id)
@@ -416,9 +420,6 @@ class FileKVStore(BaseKVStore):
         self.root_dir = Path(root_dir)
         self._lock = asyncio.Lock()
 
-    async def setup(self) -> None:
-        await asyncio.to_thread(self.root_dir.mkdir, parents=True, exist_ok=True)
-
     async def get(self, namespace: tuple[str, ...], key: str) -> dict[str, Any] | None:
         return await self._locked(self._get, namespace, key)
 
@@ -437,6 +438,9 @@ class FileKVStore(BaseKVStore):
 
     async def clear_namespace(self, namespace: tuple[str, ...]) -> int:
         return await self._locked(self._clear_namespace, namespace)
+
+    async def setup(self) -> None:
+        await asyncio.to_thread(self.root_dir.mkdir, parents=True, exist_ok=True)
 
     async def _locked(self, fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
         async with self._lock:

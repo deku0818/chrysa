@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import pytest
+
 from chrysa import (
     COMPACT_TAG,
     REMINDER_TAG,
     AssistantMessage,
+    InteractionRequest,
+    PendingInteraction,
     Usage,
     UserMessage,
     wrap_tag,
@@ -12,12 +16,18 @@ from chrysa.types import (
     context_window_tokens,
     estimate_tokens,
     message_size,
-    truncate_text_to_max_bytes,
+    truncate_utf8,
 )
 
 
-def test_truncate_text_respects_utf8_boundaries() -> None:
-    assert truncate_text_to_max_bytes("你好世界", 7) == "你好"
+def test_truncate_utf8_respects_multibyte_boundaries() -> None:
+    assert truncate_utf8("你好世界", 7) == "你好"
+    with pytest.raises(ValueError):
+        PendingInteraction(
+            request=InteractionRequest(kind="ask"),
+            stage="authorize",
+            tool_call_ids=(),
+        )
 
 
 def test_context_window_tokens_anchors_on_last_usage() -> None:

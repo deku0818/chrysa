@@ -6,7 +6,6 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
 from typing import Any, TypeAlias, TypeVar
 
 from chrysa.stores._projection import (
@@ -26,6 +25,7 @@ from chrysa.stores.base import (
     CompactionRecord,
     SessionRecord,
     StoredMessage,
+    TableSchema,
     decode_record,
     encode_record,
 )
@@ -53,12 +53,6 @@ _SEARCH_SESSION_SELECT = (
     "SELECT s.updated_at AS session_updated, s.session_id AS session_id, "
     "COALESCE(s.title_text, '') AS session_title, s.workspace AS workspace, "
 )
-
-
-@dataclass(frozen=True)
-class TableSchema:
-    name: str
-    statements: tuple[str, ...]
 
 
 class SqlConnection(ABC):
@@ -124,12 +118,6 @@ class SqlSessionStore(BaseSessionStore):
         self._like_op = like_op
         self._fts_table = fts_table
         self._is_plaintext = type(self.codec) is JsonCodec
-
-    async def setup(self) -> None:
-        await self._db.open(self._schemas)
-
-    async def aclose(self) -> None:
-        await self._db.close()
 
     async def get_session(self, session_id: str) -> SessionRecord | None:
         row = await self._db.fetchone(
@@ -397,6 +385,12 @@ class SqlSessionStore(BaseSessionStore):
             offset,
         )
 
+    async def setup(self) -> None:
+        await self._db.open(self._schemas)
+
+    async def aclose(self) -> None:
+        await self._db.close()
+
     async def _load_projected(
         self, session_id: str
     ) -> tuple[int, list[ProjectedMessage]]:
@@ -574,11 +568,7 @@ class SqlSessionStore(BaseSessionStore):
         return None, self.codec.encode({"title": title})
 
     def _decode_title(self, title_text: str | None, title_blob: Any) -> str:
-        data = (
-            self.codec.decode(bytes(title_blob))
-            if title_blob is not None
-            else self._decode_plain_fallback({"title": title_text or ""})
-        )
+        data = self._decode_column(title_blob, {"title": title_text or ""})
         return str(data["title"])
 
     def _encode_index_entry(
@@ -601,16 +591,13 @@ class SqlSessionStore(BaseSessionStore):
 
     def _decode_index_entry(self, row: Row) -> ProjectedMessage:
         seq, turn_seq, kind, created_at, media_flags, content_text, content_blob = row
-        data = (
-            self.codec.decode(bytes(content_blob))
-            if content_blob is not None
-            else self._decode_plain_fallback(
-                {
-                    "text": content_text or "",
-                    "has_image": bool(media_flags & 1),
-                    "has_document": bool(media_flags & 2),
-                }
-            )
+        data = self._decode_column(
+            content_blob,
+            {
+                "text": content_text or "",
+                "has_image": bool(media_flags & 1),
+                "has_document": bool(media_flags & 2),
+            },
         )
         return ProjectedMessage(
             seq=seq,
@@ -622,10 +609,14 @@ class SqlSessionStore(BaseSessionStore):
             has_document=bool(data.get("has_document", False)),
         )
 
-    def _decode_plain_fallback(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _decode_column(
+        self, blob: Any, plain_fallback: dict[str, Any]
+    ) -> dict[str, Any]:
+        if blob is not None:
+            return self.codec.decode(bytes(blob))
         if self._is_plaintext:
-            return payload
-        return self.codec.decode(_PLAIN_JSON.encode(payload))
+            return plain_fallback
+        return self.codec.decode(_PLAIN_JSON.encode(plain_fallback))
 
     def _decode_session(self, row: Row) -> SessionRecord:
         sid, ws, created_at, updated_at, count, title_text, title_blob, meta = row
@@ -662,12 +653,6 @@ class SqlKVStore(BaseKVStore):
         super().__init__(codec)
         self._db = backend
         self._schemas = (schema,)
-
-    async def setup(self) -> None:
-        await self._db.open(self._schemas)
-
-    async def aclose(self) -> None:
-        await self._db.close()
 
     async def get(self, namespace: tuple[str, ...], key: str) -> dict[str, Any] | None:
         row = await self._db.fetchone(
@@ -709,42 +694,17 @@ class SqlKVStore(BaseKVStore):
             (_encode_namespace(namespace),),
         )
 
+    async def setup(self) -> None:
+        await self._db.open(self._schemas)
+
+    async def aclose(self) -> None:
+        await self._db.close()
+
 
 def session_schemas(
     *, real: str, blob: str, sqlite_fts: bool = False
 ) -> tuple[TableSchema, ...]:
-    fts = (
-        (
-            TableSchema(
-                "chrysa_message_fts",
-                (
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS chrysa_message_fts USING fts5("
-                    "content_text, content='chrysa_message_index', "
-                    "content_rowid='rowid', tokenize='trigram')",
-                    "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_ai "
-                    "AFTER INSERT ON chrysa_message_index "
-                    "WHEN NEW.content_text IS NOT NULL BEGIN "
-                    "INSERT INTO chrysa_message_fts(rowid, content_text) "
-                    "VALUES (NEW.rowid, NEW.content_text); END",
-                    "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_ad "
-                    "AFTER DELETE ON chrysa_message_index "
-                    "WHEN OLD.content_text IS NOT NULL BEGIN "
-                    "INSERT INTO chrysa_message_fts(chrysa_message_fts, rowid, content_text) "
-                    "VALUES ('delete', OLD.rowid, OLD.content_text); END",
-                    "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_au "
-                    "AFTER UPDATE ON chrysa_message_index BEGIN "
-                    "INSERT INTO chrysa_message_fts(chrysa_message_fts, rowid, content_text) "
-                    "SELECT 'delete', OLD.rowid, OLD.content_text "
-                    "WHERE OLD.content_text IS NOT NULL; "
-                    "INSERT INTO chrysa_message_fts(rowid, content_text) "
-                    "SELECT NEW.rowid, NEW.content_text "
-                    "WHERE NEW.content_text IS NOT NULL; END",
-                ),
-            ),
-        )
-        if sqlite_fts
-        else ()
-    )
+    fts = (_sqlite_fts_schema(),) if sqlite_fts else ()
     return (
         TableSchema(
             "chrysa_sessions",
@@ -817,6 +777,35 @@ def kv_schema(*, real: str, blob: str) -> TableSchema:
             "namespace TEXT NOT NULL, key TEXT NOT NULL, "
             f"value {blob} NOT NULL, updated_at {real} NOT NULL, "
             "PRIMARY KEY (namespace, key))",
+        ),
+    )
+
+
+def _sqlite_fts_schema() -> TableSchema:
+    return TableSchema(
+        "chrysa_message_fts",
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS chrysa_message_fts USING fts5("
+            "content_text, content='chrysa_message_index', "
+            "content_rowid='rowid', tokenize='trigram')",
+            "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_ai "
+            "AFTER INSERT ON chrysa_message_index "
+            "WHEN NEW.content_text IS NOT NULL BEGIN "
+            "INSERT INTO chrysa_message_fts(rowid, content_text) "
+            "VALUES (NEW.rowid, NEW.content_text); END",
+            "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_ad "
+            "AFTER DELETE ON chrysa_message_index "
+            "WHEN OLD.content_text IS NOT NULL BEGIN "
+            "INSERT INTO chrysa_message_fts(chrysa_message_fts, rowid, content_text) "
+            "VALUES ('delete', OLD.rowid, OLD.content_text); END",
+            "CREATE TRIGGER IF NOT EXISTS trg_chrysa_message_index_au "
+            "AFTER UPDATE ON chrysa_message_index BEGIN "
+            "INSERT INTO chrysa_message_fts(chrysa_message_fts, rowid, content_text) "
+            "SELECT 'delete', OLD.rowid, OLD.content_text "
+            "WHERE OLD.content_text IS NOT NULL; "
+            "INSERT INTO chrysa_message_fts(rowid, content_text) "
+            "SELECT NEW.rowid, NEW.content_text "
+            "WHERE NEW.content_text IS NOT NULL; END",
         ),
     )
 

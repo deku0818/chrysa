@@ -36,48 +36,7 @@ class ToolOutcome:
     rejected_by_user: bool = False
 
 
-@dataclass(frozen=True)
-class _ApprovalPrompt:
-    channel: InteractionChannel
-    request: InteractionRequest
-
-
 CallOutcome = ToolOutcome | PauseSignal
-IndexedBatchItem = tuple[int, ToolCall, _ApprovalPrompt]
-
-
-def to_result_message(call: ToolCall, result: ToolResult) -> ToolResultMessage:
-    return ToolResultMessage(
-        tool_call_id=call.id,
-        tool_name=call.name,
-        content=result.content,
-        is_error=result.is_error,
-        meta=result.meta,
-    )
-
-
-def should_stop_after_tools(outcomes: Sequence[ToolOutcome]) -> bool:
-    return any(out.stop for out in outcomes) or (
-        not any(out.executed for out in outcomes)
-        and any(out.rejected_by_user for out in outcomes)
-    )
-
-
-def resolve_batch_decision(reply: InteractionResponse, pos: int) -> str:
-    decisions = reply.data.get("decisions")
-    if isinstance(decisions, list) and pos < len(decisions):
-        return str(decisions[pos])
-    return reply.decision
-
-
-def rejected_outcome(
-    call: ToolCall, reply: InteractionResponse, decision: str | None = None
-) -> ToolOutcome:
-    dec = decision if decision is not None else reply.decision
-    reason = reply.data.get("reason") or f"Tool '{call.name}' rejected ({dec})."
-    return ToolOutcome(
-        ToolResult.error(str(reason)), stop=reply.stop, rejected_by_user=True
-    )
 
 
 @dataclass
@@ -138,80 +97,69 @@ class ToolBatchExecution:
             match await self._evaluate_gate(call):
                 case ToolOutcome() as denied:
                     return denied
-                case _ApprovalPrompt(channel=channel, request=request):
-                    if (
-                        outcome := await self._prompt_approval(channel, call, request)
-                    ) is not None:
-                        return outcome
+                case _ApprovalPrompt() as prompt:
+                    return await self._approve_and_invoke(call, prompt)
         return await self._invoke_call(call)
 
     async def _run_batched(self, calls: Sequence[ToolCall]) -> list[CallOutcome]:
         gates = await asyncio.gather(*(self._evaluate_gate(call) for call in calls))
         outcomes: dict[int, CallOutcome] = {}
-        approval_batch: list[IndexedBatchItem] = []
-        tasks: list[Awaitable[list[tuple[int, CallOutcome]]]] = []
+        approval_batch: list[_IndexedApproval] = []
+        tasks: list[Awaitable[dict[int, CallOutcome]]] = []
+
+        async def indexed(
+            idx: int, coro: Awaitable[CallOutcome]
+        ) -> dict[int, CallOutcome]:
+            return {idx: await coro}
 
         for idx, (call, gate) in enumerate(zip(calls, gates, strict=True)):
             match gate:
                 case None:
-                    tasks.append(self._invoke_indexed(idx, call))
+                    tasks.append(indexed(idx, self._invoke_call(call)))
                 case ToolOutcome():
                     outcomes[idx] = gate
                 case _ApprovalPrompt(request=req) if req.kind == "tool_approval":
                     approval_batch.append((idx, call, gate))
                 case _ApprovalPrompt():
-                    tasks.append(self._prompt_and_invoke(idx, call, gate))
+                    tasks.append(indexed(idx, self._approve_and_invoke(call, gate)))
 
         if approval_batch:
             tasks.append(self._run_approval_batch(approval_batch))
-        if tasks:
-            for chunk in await asyncio.gather(*tasks):
-                outcomes.update(chunk)
+        for chunk in await asyncio.gather(*tasks):
+            outcomes.update(chunk)
         return [outcomes[i] for i in range(len(calls))]
 
-    async def _invoke_indexed(
-        self, idx: int, call: ToolCall
-    ) -> list[tuple[int, CallOutcome]]:
-        return [(idx, await self._invoke_call(call))]
-
-    async def _prompt_and_invoke(
-        self, idx: int, call: ToolCall, prompt: _ApprovalPrompt
-    ) -> list[tuple[int, CallOutcome]]:
-        outcome = await self._prompt_approval(prompt.channel, call, prompt.request)
-        return [
-            (idx, outcome if outcome is not None else await self._invoke_call(call))
-        ]
-
     async def _run_approval_batch(
-        self, approval_batch: Sequence[IndexedBatchItem]
-    ) -> list[tuple[int, CallOutcome]]:
-        _, first_call, first_prompt = approval_batch[0]
+        self, approval_batch: Sequence[_IndexedApproval]
+    ) -> dict[int, CallOutcome]:
+        _, _, first_prompt = approval_batch[0]
         reply = await self._request_interaction(
             first_prompt.channel,
             PendingInteraction(
                 request=_merge_approval_request(approval_batch),
-                tool_call_id=first_call.id,
                 stage="authorize",
                 tool_call_ids=tuple(call.id for _, call, _ in approval_batch),
             ),
         )
         if isinstance(reply, PauseSignal):
-            return [(idx, reply) for idx, _, _ in approval_batch]
+            return {idx: reply for idx, _, _ in approval_batch}
 
-        batch_outcomes: list[tuple[int, CallOutcome]] = []
-        approved_tasks: list[Awaitable[list[tuple[int, CallOutcome]]]] = []
-
+        outcomes: dict[int, CallOutcome] = {}
+        approved: list[tuple[int, ToolCall]] = []
         for pos, (idx, call, _) in enumerate(approval_batch):
-            decision = resolve_batch_decision(reply, pos)
+            decision = resolve_batch_decision(reply, call.id, pos)
             if decision in APPROVE_DECISIONS:
-                approved_tasks.append(self._invoke_indexed(idx, call))
+                approved.append((idx, call))
             else:
-                batch_outcomes.append((idx, rejected_outcome(call, reply, decision)))
+                outcomes[idx] = rejected_outcome(call, reply, decision)
 
-        if approved_tasks:
-            for chunk in await asyncio.gather(*approved_tasks):
-                batch_outcomes.extend(chunk)
-        return batch_outcomes
+        if approved:
+            results = await asyncio.gather(
+                *(self._invoke_call(call) for _, call in approved)
+            )
+            for (idx, _), outcome in zip(approved, results, strict=True):
+                outcomes[idx] = outcome
+        return outcomes
 
     async def _evaluate_gate(
         self, call: ToolCall
@@ -254,18 +202,22 @@ class ToolBatchExecution:
             case _:
                 assert_never(decision)
 
-    async def _prompt_approval(
-        self, channel: InteractionChannel, call: ToolCall, request: InteractionRequest
-    ) -> CallOutcome | None:
+    async def _approve_and_invoke(
+        self, call: ToolCall, prompt: _ApprovalPrompt
+    ) -> CallOutcome:
         reply = await self._request_interaction(
-            channel,
+            prompt.channel,
             PendingInteraction(
-                request=request, tool_call_id=call.id, stage="authorize"
+                request=prompt.request,
+                stage="authorize",
+                tool_call_ids=(call.id,),
             ),
         )
         if isinstance(reply, PauseSignal):
             return reply
-        return None if reply.approved else rejected_outcome(call, reply)
+        if not reply.approved:
+            return rejected_outcome(call, reply)
+        return await self._invoke_call(call)
 
     async def _request_interaction(
         self, channel: InteractionChannel, pending: PendingInteraction
@@ -305,7 +257,9 @@ class ToolBatchExecution:
                 assert channel is not None
                 reply = await self._request_interaction(
                     channel,
-                    PendingInteraction(request=req, tool_call_id=call.id, stage="tool"),
+                    PendingInteraction(
+                        request=req, stage="tool", tool_call_ids=(call.id,)
+                    ),
                 )
                 if isinstance(reply, PauseSignal):
                     pauses.append(reply)
@@ -343,8 +297,57 @@ class ToolBatchExecution:
         )
 
 
+def to_result_message(call: ToolCall, result: ToolResult) -> ToolResultMessage:
+    return ToolResultMessage(
+        tool_call_id=call.id,
+        tool_name=call.name,
+        content=result.content,
+        is_error=result.is_error,
+        meta=result.meta,
+    )
+
+
+def should_stop_after_tools(outcomes: Sequence[ToolOutcome]) -> bool:
+    return any(out.stop for out in outcomes) or (
+        not any(out.executed for out in outcomes)
+        and any(out.rejected_by_user for out in outcomes)
+    )
+
+
+def resolve_batch_decision(reply: InteractionResponse, call_id: str, pos: int) -> str:
+    decisions = reply.data.get("decisions")
+    if isinstance(decisions, Mapping) and call_id in decisions:
+        return str(decisions[call_id])
+    if (
+        isinstance(decisions, Sequence)
+        and not isinstance(decisions, (str, bytes))
+        and pos < len(decisions)
+    ):
+        return str(decisions[pos])
+    return reply.decision
+
+
+def rejected_outcome(
+    call: ToolCall, reply: InteractionResponse, decision: str | None = None
+) -> ToolOutcome:
+    resolved = decision if decision is not None else reply.decision
+    reason = reply.data.get("reason") or f"Tool '{call.name}' rejected ({resolved})."
+    return ToolOutcome(
+        ToolResult.error(str(reason)), stop=reply.stop, rejected_by_user=True
+    )
+
+
+@dataclass(frozen=True)
+class _ApprovalPrompt:
+    channel: InteractionChannel
+    request: InteractionRequest
+
+
+_IndexedApproval = tuple[int, ToolCall, _ApprovalPrompt]
+
+
 def _merge_approval_request(
-    approval_batch: Sequence[IndexedBatchItem],
+    approval_batch: Sequence[_IndexedApproval],
 ) -> InteractionRequest:
     if len(approval_batch) == 1:
         return approval_batch[0][2].request

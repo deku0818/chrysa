@@ -1,4 +1,3 @@
-from chrysa.stores._sql import TableSchema
 from chrysa.stores.base import (
     ALL_SEARCH_SCOPES,
     BaseKVStore,
@@ -10,6 +9,7 @@ from chrysa.stores.base import (
     SearchScope,
     SessionRecord,
     StoredMessage,
+    TableSchema,
     TurnSummary,
 )
 from chrysa.stores.codec import AesCodec, JsonCodec, PayloadCodec

@@ -5,7 +5,7 @@ from typing import Protocol, runtime_checkable
 
 from chrysa.tools.base import ToolResult
 from chrysa.types.messages import TextBlock, has_media
-from chrysa.types.sizing import text_size, truncate_text_to_max_bytes
+from chrysa.types.sizing import text_size, truncate_utf8
 
 MIN_TOOL_RESULT_BYTES = 4096
 
@@ -117,7 +117,7 @@ def _result_text_bytes(result: ToolResult) -> int:
 def _format_truncated(full_text: str, max_bytes: int) -> str:
     orig_bytes = text_size(full_text)
     orig_lines = full_text.count("\n") + 1
-    head_raw = truncate_text_to_max_bytes(full_text, max_bytes)
+    head_raw = truncate_utf8(full_text, max_bytes)
     shown_bytes = text_size(head_raw)
     shown_lines = head_raw.count("\n") + 1
     footer = (
@@ -127,4 +127,4 @@ def _format_truncated(full_text: str, max_bytes: int) -> str:
         f"({orig_lines - shown_lines} lines), limit {max_bytes} bytes]"
     )
     budget = max(max_bytes - text_size(footer), 1)
-    return truncate_text_to_max_bytes(full_text, budget) + footer
+    return truncate_utf8(full_text, budget) + footer

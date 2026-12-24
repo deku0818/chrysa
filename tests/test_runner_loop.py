@@ -614,7 +614,7 @@ def test_inbox_queue_mutations_and_promotion() -> None:
     assert inbox.promote(q3.id) is None
     assert [m.id for m in inbox.queued] == [q1.id]
 
-    assert inbox.drain() == [promoted]
+    assert inbox.drain_interjections() == [promoted]
     assert inbox.drain_queued() == [updated_q1]
     assert inbox.queued == ()
     assert inbox.update(q1.id, "too late") is None

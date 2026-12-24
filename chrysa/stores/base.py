@@ -10,7 +10,6 @@ from typing import Any, Self, TypeVar
 
 from chrysa.stores._projection import (
     ALL_SEARCH_SCOPES,
-    MessageIndexKind,
     ProjectedMessage,
     SearchHit,
     SearchScope,
@@ -29,25 +28,6 @@ from chrysa.types.messages import Message, Usage, UserMessage
 from chrysa.types.serde import from_data, to_data
 
 T = TypeVar("T")
-
-__all__ = [
-    "ALL_SEARCH_SCOPES",
-    "BaseKVStore",
-    "BaseSessionStore",
-    "CompactionRecord",
-    "HistoryPage",
-    "MessageIndexKind",
-    "ModelContext",
-    "ProjectedMessage",
-    "SearchHit",
-    "SearchScope",
-    "SessionRecord",
-    "StoredMessage",
-    "TurnSummary",
-    "decode_record",
-    "encode_record",
-    "new_compaction_id",
-]
 
 
 def new_compaction_id() -> str:
@@ -103,12 +83,10 @@ class HistoryPage:
     after_seq: int | None = None
 
 
-def encode_record(codec: PayloadCodec, value: Any) -> bytes:
-    return codec.encode(to_data(value))
-
-
-def decode_record(codec: PayloadCodec, tp: type[T], raw: bytes) -> T:
-    return from_data(tp, codec.decode(raw))
+@dataclass(frozen=True)
+class TableSchema:
+    name: str
+    statements: tuple[str, ...]
 
 
 class BaseSessionStore(ABC):
@@ -131,19 +109,6 @@ class BaseSessionStore(ABC):
 
     def acquire_session(self, session_id: str) -> AbstractAsyncContextManager[None]:
         return self.session_lock.acquire(session_id)
-
-    async def setup(self) -> None:
-        return None
-
-    async def aclose(self) -> None:
-        return None
-
-    async def __aenter__(self) -> Self:
-        await self.setup()
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.aclose()
 
     @abstractmethod
     async def get_session(self, session_id: str) -> SessionRecord | None: ...
@@ -380,6 +345,19 @@ class BaseSessionStore(ABC):
         assert saved is not None
         return saved
 
+    async def setup(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def __aenter__(self) -> Self:
+        await self.setup()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
     async def _load_projected(
         self, session_id: str
     ) -> tuple[int, list[ProjectedMessage]]:
@@ -453,19 +431,6 @@ class BaseKVStore(ABC):
     def __init__(self, codec: PayloadCodec | None = None) -> None:
         self.codec: PayloadCodec = codec or JsonCodec()
 
-    async def setup(self) -> None:
-        return None
-
-    async def aclose(self) -> None:
-        return None
-
-    async def __aenter__(self) -> Self:
-        await self.setup()
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.aclose()
-
     @abstractmethod
     async def get(
         self, namespace: tuple[str, ...], key: str
@@ -486,6 +451,27 @@ class BaseKVStore(ABC):
 
     @abstractmethod
     async def clear_namespace(self, namespace: tuple[str, ...]) -> int: ...
+
+    async def setup(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def __aenter__(self) -> Self:
+        await self.setup()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+
+def encode_record(codec: PayloadCodec, value: Any) -> bytes:
+    return codec.encode(to_data(value))
+
+
+def decode_record(codec: PayloadCodec, tp: type[T], raw: bytes) -> T:
+    return from_data(tp, codec.decode(raw))
 
 
 def _validate_history_args(

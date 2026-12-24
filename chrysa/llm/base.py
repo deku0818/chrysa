@@ -3,10 +3,9 @@ from __future__ import annotations
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, Self, TypeAlias, TypeVar
+from dataclasses import dataclass, field, fields, replace
+from typing import Any, Self, TypeAlias, TypedDict, TypeVar, Unpack
 
-from chrysa.types._sentinel import UNSET, Unset, resolve_unset
 from chrysa.types.events import (
     SearchEndEvent,
     SearchStartEvent,
@@ -58,6 +57,17 @@ class RateLimitError(TransientModelError):
     pass
 
 
+class ModelOptionKwargs(TypedDict, total=False):
+    max_tokens: int | None
+    temperature: float | None
+    reasoning_effort: str | None
+    cache_control: Mapping[str, Any] | None
+    builtin_tools: Sequence[Mapping[str, Any]]
+    extra_body: Mapping[str, Any] | None
+    extra_headers: Mapping[str, str] | None
+    provider_options: Mapping[str, Any] | None
+
+
 @dataclass(frozen=True)
 class ModelRequest:
     messages: tuple[Message, ...]
@@ -86,6 +96,22 @@ class ModelOptions:
     extra_headers: dict[str, str] = field(default_factory=dict)
     provider_options: dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def from_kwargs(cls, **kwargs: Unpack[ModelOptionKwargs]) -> ModelOptions:
+        if not kwargs:
+            return _DEFAULT_MODEL_OPTIONS
+        normalized: dict[str, Any] = dict(kwargs)
+        if (cache_control := normalized.get("cache_control")) is not None:
+            normalized["cache_control"] = dict(cache_control)
+        if "builtin_tools" in normalized:
+            normalized["builtin_tools"] = tuple(
+                dict(item) for item in normalized["builtin_tools"]
+            )
+        for key in ("extra_body", "extra_headers", "provider_options"):
+            if key in normalized:
+                normalized[key] = dict(normalized[key] or {})
+        return cls(**normalized)
+
     def apply(self, request: ModelRequest) -> ModelRequest:
         if self == _DEFAULT_MODEL_OPTIONS:
             return request
@@ -100,36 +126,6 @@ class ModelOptions:
             extra_headers={**self.extra_headers, **request.extra_headers},
             provider_options={**self.provider_options, **request.provider_options},
         )
-
-
-def _pick(value: T | None, default: T | None) -> T | None:
-    return default if value is None else value
-
-
-_DEFAULT_MODEL_OPTIONS = ModelOptions()
-
-
-def make_model_options(
-    *,
-    max_tokens: int | None = None,
-    temperature: float | None = None,
-    reasoning_effort: str | None = None,
-    cache_control: Mapping[str, Any] | None = None,
-    builtin_tools: Sequence[Mapping[str, Any]] = (),
-    extra_body: Mapping[str, Any] | None = None,
-    extra_headers: Mapping[str, str] | None = None,
-    provider_options: Mapping[str, Any] | None = None,
-) -> ModelOptions:
-    return ModelOptions(
-        max_tokens=max_tokens,
-        temperature=temperature,
-        reasoning_effort=reasoning_effort,
-        cache_control=dict(cache_control) if cache_control is not None else None,
-        builtin_tools=tuple(dict(item) for item in builtin_tools),
-        extra_body=dict(extra_body) if extra_body else {},
-        extra_headers=dict(extra_headers) if extra_headers else {},
-        provider_options=dict(provider_options) if provider_options else {},
-    )
 
 
 @dataclass(frozen=True)
@@ -157,7 +153,7 @@ class BaseModelClient(ABC):
     """
 
     _context_window: int | None = None
-    _options: ModelOptions = _DEFAULT_MODEL_OPTIONS
+    _options: ModelOptions = ModelOptions()
 
     @property
     @abstractmethod
@@ -172,30 +168,15 @@ class BaseModelClient(ABC):
     def options(self) -> ModelOptions:
         return self._options
 
-    def with_options(
-        self,
-        *,
-        max_tokens: int | Unset | None = UNSET,
-        temperature: float | Unset | None = UNSET,
-        reasoning_effort: str | Unset | None = UNSET,
-        cache_control: Mapping[str, Any] | Unset | None = UNSET,
-        builtin_tools: Sequence[Mapping[str, Any]] | Unset = UNSET,
-        extra_body: Mapping[str, Any] | Unset | None = UNSET,
-        extra_headers: Mapping[str, str] | Unset | None = UNSET,
-        provider_options: Mapping[str, Any] | Unset | None = UNSET,
-    ) -> Self:
-        base = self._options
+    def with_options(self, **updates: Unpack[ModelOptionKwargs]) -> Self:
         cloned = copy.copy(self)
-        cloned._options = make_model_options(
-            max_tokens=resolve_unset(max_tokens, base.max_tokens),
-            temperature=resolve_unset(temperature, base.temperature),
-            reasoning_effort=resolve_unset(reasoning_effort, base.reasoning_effort),
-            cache_control=resolve_unset(cache_control, base.cache_control),
-            builtin_tools=resolve_unset(builtin_tools, base.builtin_tools),
-            extra_body=resolve_unset(extra_body, base.extra_body),
-            extra_headers=resolve_unset(extra_headers, base.extra_headers),
-            provider_options=resolve_unset(provider_options, base.provider_options),
-        )
+        if not updates:
+            return cloned
+        merged: dict[str, Any] = {
+            f.name: getattr(self._options, f.name) for f in fields(self._options)
+        }
+        merged.update(updates)
+        cloned._options = ModelOptions.from_kwargs(**merged)
         return cloned
 
     def resolve_request(self, request: ModelRequest) -> ModelRequest:
@@ -229,15 +210,12 @@ class BaseModelClient(ABC):
         self,
         *,
         context_window: int | None = None,
-        options: ModelOptions = _DEFAULT_MODEL_OPTIONS,
+        **options: Unpack[ModelOptionKwargs],
     ) -> None:
         if context_window is not None and context_window <= 0:
             raise ValueError("context_window must be > 0")
         self._context_window = context_window
-        self._options = options
-
-
-_FOREIGN_BLOCK_TYPES = (ThinkingBlock, ServerToolUseBlock, ServerToolResultBlock)
+        self._options = ModelOptions.from_kwargs(**options)
 
 
 def strip_foreign_reasoning(
@@ -272,3 +250,11 @@ def strip_foreign_reasoning(
             )
         )
     return projected
+
+
+_DEFAULT_MODEL_OPTIONS = ModelOptions()
+_FOREIGN_BLOCK_TYPES = (ThinkingBlock, ServerToolUseBlock, ServerToolResultBlock)
+
+
+def _pick(value: T | None, default: T | None) -> T | None:
+    return default if value is None else value

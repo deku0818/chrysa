@@ -712,7 +712,7 @@ def _make_pending(
         request=InteractionRequest(
             kind="ask", payload={"question": "Proceed?"}, interaction_id=interaction_id
         ),
-        tool_call_id=tool_call_id,
         stage=stage,
+        tool_call_ids=(tool_call_id,),
         created_at=created_at,
     )

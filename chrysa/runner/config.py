@@ -96,14 +96,6 @@ class DrainToken:
         await self._event.wait()
 
 
-def _tag_mode_meta(meta: dict[str, Any], mode: InboxMode) -> dict[str, Any]:
-    cleaned = {
-        k: v for k, v in meta.items() if k not in ("is_interjection", "is_queued")
-    }
-    cleaned["is_interjection" if mode == "interject" else "is_queued"] = True
-    return cleaned
-
-
 class Inbox:
     """Dual queue for mid-run interjections and post-turn queued follow-ups."""
 
@@ -132,11 +124,6 @@ class Inbox:
         else:
             self._queued.append(msg)
         return msg
-
-    def _queued_index(self, message_id: str) -> int | None:
-        return next(
-            (i for i, msg in enumerate(self._queued) if msg.id == message_id), None
-        )
 
     def update(
         self,
@@ -177,7 +164,7 @@ class Inbox:
         self._interjections.append(promoted)
         return promoted
 
-    def drain(self) -> list[UserMessage]:
+    def drain_interjections(self) -> list[UserMessage]:
         out = list(self._interjections)
         self._interjections.clear()
         return out
@@ -186,3 +173,16 @@ class Inbox:
         out = list(self._queued)
         self._queued.clear()
         return out
+
+    def _queued_index(self, message_id: str) -> int | None:
+        return next(
+            (i for i, msg in enumerate(self._queued) if msg.id == message_id), None
+        )
+
+
+def _tag_mode_meta(meta: dict[str, Any], mode: InboxMode) -> dict[str, Any]:
+    cleaned = {
+        k: v for k, v in meta.items() if k not in ("is_interjection", "is_queued")
+    }
+    cleaned["is_interjection" if mode == "interject" else "is_queued"] = True
+    return cleaned

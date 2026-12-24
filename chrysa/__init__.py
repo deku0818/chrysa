@@ -48,7 +48,6 @@ from chrysa.llm import (
     ModelStreamEvent,
     PromptTooLongError,
     RateLimitError,
-    ToolSpec,
     TransientModelError,
 )
 from chrysa.mcp import HttpServer, MCPPool, MCPServerConfig, MCPSession, StdioServer
@@ -137,6 +136,7 @@ from chrysa.types import (
     ToolCallGeneratingEvent,
     ToolCallStartEvent,
     ToolResultMessage,
+    ToolSpec,
     TurnEndEvent,
     TurnRollbackEvent,
     TurnStartEvent,

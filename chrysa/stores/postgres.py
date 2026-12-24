@@ -12,10 +12,10 @@ from chrysa.stores._sql import (
     SqlConnection,
     SqlKVStore,
     SqlSessionStore,
-    TableSchema,
     kv_schema,
     session_schemas,
 )
+from chrysa.stores.base import TableSchema
 from chrysa.stores.codec import PayloadCodec
 from chrysa.stores.lock import SessionLock
 
@@ -41,7 +41,7 @@ class PostgresSessionStore(SqlSessionStore):
         session_lock: SessionLock | None = None,
     ) -> None:
         super().__init__(
-            _make_backend(target, min_size=min_size, max_size=max_size),
+            _PostgresBackend(target, min_size=min_size, max_size=max_size),
             POSTGRES_SESSION_SCHEMAS,
             codec=codec,
             session_lock=session_lock,
@@ -62,21 +62,10 @@ class PostgresKVStore(SqlKVStore):
         codec: PayloadCodec | None = None,
     ) -> None:
         super().__init__(
-            _make_backend(target, min_size=min_size, max_size=max_size),
+            _PostgresBackend(target, min_size=min_size, max_size=max_size),
             POSTGRES_KV_SCHEMA,
             codec=codec,
         )
-
-
-def _make_backend(
-    target: str | AsyncConnectionPool[Any] | AsyncConnection[Any],
-    *,
-    min_size: int,
-    max_size: int,
-) -> SqlBackend:
-    if isinstance(target, str) or callable(getattr(target, "connection", None)):
-        return _PostgresPoolBackend(target, min_size=min_size, max_size=max_size)  # type: ignore[arg-type]
-    return _PostgresSingleConnBackend(target)  # type: ignore[arg-type]
 
 
 class _PostgresConnection(SqlConnection):
@@ -99,70 +88,47 @@ class _PostgresConnection(SqlConnection):
             return await cur.fetchall()
 
 
-class _PostgresPoolBackend(SqlBackend):
-    """Uses an owned or borrowed psycopg AsyncConnectionPool for concurrent access."""
-
+class _PostgresBackend(SqlBackend):
     def __init__(
         self,
-        target: str | AsyncConnectionPool[Any],
+        target: str | AsyncConnectionPool[Any] | AsyncConnection[Any],
         *,
         min_size: int = 1,
         max_size: int = 10,
     ) -> None:
+        is_pool = callable(getattr(target, "connection", None))
         self._dsn: str | None = target if isinstance(target, str) else None
         self._pool: AsyncConnectionPool[Any] | None = (
-            None if isinstance(target, str) else target
+            target if is_pool else None  # type: ignore[assignment]
         )
-        self._owned = isinstance(target, str)
+        self._conn: AsyncConnection[Any] | None = (
+            None if isinstance(target, str) or is_pool else target  # type: ignore[assignment]
+        )
         self._min_size = min_size
         self._max_size = max_size
         self._opened = False
         self._setup_lock = asyncio.Lock()
+        self._conn_lock = asyncio.Lock()
 
     async def open(self, schemas: Sequence[TableSchema]) -> None:
         async with self._setup_lock:
             if self._opened:
                 return
-            if self._owned:
-                try:
-                    from psycopg_pool import AsyncConnectionPool
-                except ImportError as exc:
-                    raise ImportError(
-                        "Postgres stores require psycopg and psycopg-pool: "
-                        "install 'chrysa[postgres]'"
-                    ) from exc
-                assert self._dsn is not None
-                pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
-                    self._dsn,
-                    min_size=self._min_size,
-                    max_size=self._max_size,
-                    open=False,
-                    kwargs={"autocommit": True, "prepare_threshold": 0},
+            if self._dsn is not None:
+                self._pool = await _open_owned_pool(
+                    self._dsn, self._min_size, self._max_size
                 )
-                try:
-                    await pool.open(wait=True)
-                except BaseException:
-                    await pool.close()
-                    raise
-                self._pool = pool
-
             self._opened = True
             try:
                 async with self.transaction() as conn:
                     await conn.apply_schemas(schemas)
             except BaseException:
-                self._opened = False
-                if self._owned and self._pool is not None:
-                    await self._pool.close()
-                    self._pool = None
+                await self._teardown()
                 raise
 
     async def close(self) -> None:
         async with self._setup_lock:
-            self._opened = False
-            if self._owned and self._pool is not None:
-                await self._pool.close()
-                self._pool = None
+            await self._teardown()
 
     def connection(self) -> AbstractAsyncContextManager[SqlConnection]:
         return self._borrow(transactional=False)
@@ -170,8 +136,29 @@ class _PostgresPoolBackend(SqlBackend):
     def transaction(self) -> AbstractAsyncContextManager[SqlConnection]:
         return self._borrow(transactional=True)
 
+    async def _teardown(self) -> None:
+        if self._conn is not None:
+            async with self._conn_lock:
+                self._opened = False
+            return
+        self._opened = False
+        if self._dsn is not None and self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+
     @asynccontextmanager
     async def _borrow(self, *, transactional: bool) -> AsyncIterator[SqlConnection]:
+        if self._conn is not None:
+            async with self._conn_lock:
+                if not self._opened:
+                    raise RuntimeError(
+                        "Postgres store is not initialized; call setup()"
+                    )
+                async with _yield_connection(
+                    self._conn, transactional=transactional
+                ) as conn:
+                    yield conn
+            return
         if not self._opened or self._pool is None:
             raise RuntimeError("Postgres store is not initialized; call setup()")
         async with (
@@ -181,41 +168,29 @@ class _PostgresPoolBackend(SqlBackend):
             yield conn
 
 
-class _PostgresSingleConnBackend(SqlBackend):
-    """Wraps a single borrowed AsyncConnection (autocommit True or False)."""
-
-    def __init__(self, conn: AsyncConnection[Any]) -> None:
-        self._conn = conn
-        self._lock = asyncio.Lock()
-        self._opened = False
-
-    async def open(self, schemas: Sequence[TableSchema]) -> None:
-        async with self._lock:
-            if self._opened:
-                return
-            async with _yield_connection(self._conn, transactional=True) as conn:
-                await conn.apply_schemas(schemas)
-            self._opened = True
-
-    async def close(self) -> None:
-        async with self._lock:
-            self._opened = False
-
-    def connection(self) -> AbstractAsyncContextManager[SqlConnection]:
-        return self._borrow(transactional=False)
-
-    def transaction(self) -> AbstractAsyncContextManager[SqlConnection]:
-        return self._borrow(transactional=True)
-
-    @asynccontextmanager
-    async def _borrow(self, *, transactional: bool) -> AsyncIterator[SqlConnection]:
-        async with self._lock:
-            if not self._opened:
-                raise RuntimeError("Postgres store is not initialized; call setup()")
-            async with _yield_connection(
-                self._conn, transactional=transactional
-            ) as conn:
-                yield conn
+async def _open_owned_pool(
+    dsn: str, min_size: int, max_size: int
+) -> AsyncConnectionPool[Any]:
+    try:
+        from psycopg_pool import AsyncConnectionPool
+    except ImportError as exc:
+        raise ImportError(
+            "Postgres stores require psycopg and psycopg-pool: "
+            "install 'chrysa[postgres]'"
+        ) from exc
+    pool: AsyncConnectionPool[Any] = AsyncConnectionPool(
+        dsn,
+        min_size=min_size,
+        max_size=max_size,
+        open=False,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+    )
+    try:
+        await pool.open(wait=True)
+    except BaseException:
+        await pool.close()
+        raise
+    return pool
 
 
 @cache

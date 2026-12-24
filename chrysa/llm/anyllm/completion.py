@@ -51,6 +51,13 @@ from chrysa.types.messages import (
 
 ReasoningField = Literal["reasoning", "reasoning_content"]
 
+_DETAIL_TEXT_FIELDS = {
+    "reasoning.text": "text",
+    "reasoning.summary": "summary",
+    "summary": "summary",
+}
+_DETAIL_IDENTITY = ("id", "index", "format", "signature")
+
 
 @dataclass(frozen=True)
 class CompletionDialect:
@@ -208,21 +215,13 @@ def _encode_tool(spec: ToolSpec) -> dict[str, Any]:
     }
 
 
-_DETAIL_TEXT_FIELDS = {
-    "reasoning.text": "text",
-    "reasoning.summary": "summary",
-    "summary": "summary",
-}
-_DETAIL_IDENTITY = ("id", "index", "format", "signature")
-
-
 class _CompletionDecoder:
     def __init__(self, origin: tuple[str, ...]) -> None:
         self.origin = origin
         self.text_parts: list[str] = []
         self.thinking_parts: list[str] = []
         self.detail_items: list[dict[str, Any]] = []
-        self.calls: dict[int, PendingCall] = {}
+        self.pending_calls: dict[int, PendingCall] = {}
         self.id_to_idx: dict[str, int] = {}
         self.provider_extra: dict[str, Any] = {}
         self.server_blocks: list[ContentBlock] = []
@@ -269,7 +268,7 @@ class _CompletionDecoder:
                 arguments=c.arguments,
                 extra=c.extra,
             )
-            for i, c in sorted(self.calls.items())
+            for i, c in sorted(self.pending_calls.items())
             if c.name
         )
         yield ModelCompletedEvent(
@@ -318,11 +317,11 @@ class _CompletionDecoder:
         if raw_idx is not None:
             idx = int(raw_idx)
         elif raw_id:
-            idx = self.id_to_idx.get(raw_id, max(self.calls, default=-1) + 1)
+            idx = self.id_to_idx.get(raw_id, max(self.pending_calls, default=-1) + 1)
         else:
-            idx = max(self.calls, default=0)
+            idx = max(self.pending_calls, default=0)
 
-        call = self.calls.setdefault(idx, PendingCall())
+        call = self.pending_calls.setdefault(idx, PendingCall())
         if raw_id:
             call.id = raw_id
             self.id_to_idx[raw_id] = idx

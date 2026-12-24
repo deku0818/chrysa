@@ -4,6 +4,7 @@ from chrysa.tools.base import (
     ToolHandler,
     ToolProvider,
     ToolResult,
+    ToolSpec,
     tool,
 )
 from chrysa.tools.registry import ProviderSource, ToolRegistry
@@ -24,6 +25,7 @@ __all__ = [
     "ToolProvider",
     "ToolRegistry",
     "ToolResult",
+    "ToolSpec",
     "tool",
     "truncate_tool_batch",
     "truncate_tool_result",

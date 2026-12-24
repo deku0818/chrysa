@@ -26,18 +26,23 @@ class PendingInteraction:
     """An InteractionRequest bound by the runner to the tool call(s) and stage it suspends."""
 
     request: InteractionRequest
-    tool_call_id: str
     stage: InteractionStage
+    tool_call_ids: tuple[str, ...]
     created_at: float = field(default_factory=time.time)
-    tool_call_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.tool_call_ids or any(not cid for cid in self.tool_call_ids):
+            raise ValueError(
+                "tool_call_ids must be a non-empty tuple of non-empty call IDs"
+            )
 
     @property
     def interaction_id(self) -> str:
         return self.request.interaction_id
 
     @property
-    def target_call_ids(self) -> tuple[str, ...]:
-        return self.tool_call_ids or ((self.tool_call_id,) if self.tool_call_id else ())
+    def tool_call_id(self) -> str:
+        return self.tool_call_ids[0]
 
 
 @dataclass(frozen=True)

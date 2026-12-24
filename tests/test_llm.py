@@ -1169,3 +1169,5 @@ async def test_model_options_defaults_and_with_options_sharing_client() -> None:
     assert stub.calls[1]["max_tokens"] == 1024
     assert stub.calls[1]["temperature"] == 0.7
     assert stub.calls[1]["extra_headers"] == {"X-Derived": "2", "X-Req": "3"}
+    with pytest.raises(TypeError):
+        base.with_options(unknown_option=1)  # type: ignore[call-arg]

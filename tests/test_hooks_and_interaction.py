@@ -178,8 +178,8 @@ async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
     inproc = InProcessInteractionChannel(on_request=on_req)
     req = PendingInteraction(
         request=InteractionRequest(kind="tool_approval", payload={"tool": "bash"}),
-        tool_call_id="tc_0",
         stage="authorize",
+        tool_call_ids=("tc_0",),
     )
 
     task = asyncio.create_task(inproc.request("t1", req))

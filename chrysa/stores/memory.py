@@ -52,11 +52,11 @@ class InMemorySessionStore(BaseSessionStore):
         self, *, workspace: str | None = None, limit: int = 50, offset: int = 0
     ) -> list[SessionRecord]:
         items = [
-            decode_record(self.codec, SessionRecord, raw)
+            s
             for raw in self._sessions.values()
+            if (s := decode_record(self.codec, SessionRecord, raw))
+            and (workspace is None or s.workspace == workspace)
         ]
-        if workspace is not None:
-            items = [s for s in items if s.workspace == workspace]
         items.sort(key=lambda s: (s.updated_at, s.session_id), reverse=True)
         return items[offset : offset + limit]
 
@@ -170,12 +170,13 @@ class InMemorySessionStore(BaseSessionStore):
         return decode_record(self.codec, PendingInteraction, raw) if raw else None
 
     async def list_pending(self, session_id: str) -> list[PendingInteraction]:
-        items = [
-            decode_record(self.codec, PendingInteraction, raw)
-            for raw in self._pending.get(session_id, {}).values()
-        ]
-        items.sort(key=lambda p: (p.created_at, p.interaction_id))
-        return items
+        return sorted(
+            (
+                decode_record(self.codec, PendingInteraction, raw)
+                for raw in self._pending.get(session_id, {}).values()
+            ),
+            key=lambda p: (p.created_at, p.interaction_id),
+        )
 
     async def clear_pending(
         self, session_id: str, interaction_id: str | None = None

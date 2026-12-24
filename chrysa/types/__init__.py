@@ -64,7 +64,7 @@ from chrysa.types.sizing import (
     estimate_tokens,
     message_size,
     text_size,
-    truncate_text_to_max_bytes,
+    truncate_utf8,
 )
 from chrysa.types.xml import COMPACT_TAG, REMINDER_TAG, wrap_tag
 
@@ -131,6 +131,6 @@ __all__ = [
     "text_size",
     "thinking_content",
     "to_data",
-    "truncate_text_to_max_bytes",
+    "truncate_utf8",
     "wrap_tag",
 ]

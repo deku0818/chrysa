@@ -741,7 +741,7 @@ async def test_durable_batch_tool_approvals_resume_partial_and_all_rejected(
         )
         paused = await runner.run_to_completion("t-dur-batch-1", "go")
         assert paused.paused is not None
-        assert paused.paused.target_call_ids == ("c1", "c3")
+        assert paused.paused.tool_call_ids == ("c1", "c3")
         assert len(await store.list_pending("t-dur-batch-1")) == 1
         assert executed == ["read:x"]
 
@@ -751,7 +751,10 @@ async def test_durable_batch_tool_approvals_resume_partial_and_all_rejected(
             InteractionResponse(
                 interaction_id=paused.paused.interaction_id,
                 decision="approve",
-                data={"decisions": ["approve", "reject"], "reason": "skip b"},
+                data={
+                    "decisions": {"c1": "approve", "c3": "reject"},
+                    "reason": "skip b",
+                },
             ),
         )
         assert resumed.paused is None
@@ -785,7 +788,7 @@ async def test_durable_batch_tool_approvals_resume_partial_and_all_rejected(
         r_rej = runner.override(model=m_all_rej)
         p_rej = await r_rej.run_to_completion("t-dur-batch-2", "rm")
         assert p_rej.paused is not None
-        assert p_rej.paused.target_call_ids == ("r1", "r2")
+        assert p_rej.paused.tool_call_ids == ("r1", "r2")
 
         done_rej = await r_rej.resume_to_completion(
             "t-dur-batch-2",

@@ -49,6 +49,12 @@ from chrysa.types.messages import (
 
 _DEFAULT_MAX_TOKENS = 8192
 _FINISH_REASONS = {"max_tokens": "length", "tool_use": "tool_calls"}
+_USAGE_FIELDS = (
+    ("input_tokens", "raw_input"),
+    ("output_tokens", "output"),
+    ("cache_read_input_tokens", "cache_read"),
+    ("cache_creation_input_tokens", "cache_write"),
+)
 
 
 def encode(
@@ -170,14 +176,6 @@ def _encode_tool(spec: ToolSpec) -> dict[str, Any]:
         "description": spec.description,
         "input_schema": deepcopy(spec.parameters),
     }
-
-
-_USAGE_FIELDS = (
-    ("input_tokens", "raw_input"),
-    ("output_tokens", "output"),
-    ("cache_read_input_tokens", "cache_read"),
-    ("cache_creation_input_tokens", "cache_write"),
-)
 
 
 @dataclass

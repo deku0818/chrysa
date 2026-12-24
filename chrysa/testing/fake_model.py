@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Unpack
 
 from chrysa.llm.base import (
     BaseModelClient,
     ModelCompletedEvent,
+    ModelOptionKwargs,
     ModelRequest,
     ModelStreamEvent,
-    make_model_options,
 )
 from chrysa.types.events import (
     TextDeltaEvent,
@@ -48,28 +48,9 @@ class FakeModelClient(BaseModelClient):
         *,
         origin: tuple[str, ...] = ("fake", "test-model"),
         context_window: int | None = None,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        reasoning_effort: str | None = None,
-        cache_control: Mapping[str, Any] | None = None,
-        builtin_tools: Sequence[Mapping[str, Any]] = (),
-        extra_body: Mapping[str, Any] | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-        provider_options: Mapping[str, Any] | None = None,
+        **options: Unpack[ModelOptionKwargs],
     ) -> None:
-        self._configure_base(
-            context_window=context_window,
-            options=make_model_options(
-                max_tokens=max_tokens,
-                temperature=temperature,
-                reasoning_effort=reasoning_effort,
-                cache_control=cache_control,
-                builtin_tools=builtin_tools,
-                extra_body=extra_body,
-                extra_headers=extra_headers,
-                provider_options=provider_options,
-            ),
-        )
+        self._configure_base(context_window=context_window, **options)
         self._turns = list(turns)
         self._cursor = _TurnCursor()
         self._origin = origin
@@ -91,8 +72,8 @@ class FakeModelClient(BaseModelClient):
         entry = self._turns[idx]
         turn = entry(resolved) if callable(entry) else entry
 
-        for ev in turn.extra_events:
-            yield ev
+        for event in turn.extra_events:
+            yield event
 
         if turn.thinking:
             for piece in _split_chunks(turn.thinking, turn.chunk_size):

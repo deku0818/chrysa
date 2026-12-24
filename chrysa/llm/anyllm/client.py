@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, Unpack
 
 from any_llm import AnyLLM
 from any_llm.exceptions import UnsupportedParameterError
@@ -13,9 +13,9 @@ from chrysa.llm.anyllm.completion import CompletionDialect, ReasoningField
 from chrysa.llm.base import (
     BaseModelClient,
     ModelError,
+    ModelOptionKwargs,
     ModelRequest,
     ModelStreamEvent,
-    make_model_options,
 )
 
 ApiMode = Literal["completion", "responses", "messages"]
@@ -42,30 +42,11 @@ class AnyLLMClient(BaseModelClient):
         origin: tuple[str, ...] | None = None,
         reasoning_field: ReasoningField | None = None,
         require_reasoning_content: bool = False,
-        max_tokens: int | None = None,
-        temperature: float | None = None,
-        reasoning_effort: str | None = None,
-        cache_control: Mapping[str, Any] | None = None,
-        builtin_tools: Sequence[Mapping[str, Any]] = (),
-        extra_body: Mapping[str, Any] | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-        provider_options: Mapping[str, Any] | None = None,
         client: AnyLLM | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        **options: Unpack[ModelOptionKwargs],
     ) -> None:
-        self._configure_base(
-            context_window=context_window,
-            options=make_model_options(
-                max_tokens=max_tokens,
-                temperature=temperature,
-                reasoning_effort=reasoning_effort,
-                cache_control=cache_control,
-                builtin_tools=builtin_tools,
-                extra_body=extra_body,
-                extra_headers=extra_headers,
-                provider_options=provider_options,
-            ),
-        )
+        self._configure_base(context_window=context_window, **options)
         self.provider = provider
         self.model = model
         self.api_mode: ApiMode = api_mode

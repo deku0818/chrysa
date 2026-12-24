@@ -12,18 +12,6 @@ CTX_DIGEST_KEY = "ctx_digest"
 CTX_DIGEST_GEN_KEY = "ctx_digest_gen"
 
 
-def _latest_ctx_digest_gen(messages: Sequence[Message]) -> int:
-    return max(
-        (
-            gen
-            for msg in messages
-            if isinstance((gen := msg.meta.get(CTX_DIGEST_GEN_KEY)), int)
-            and not isinstance(gen, bool)
-        ),
-        default=0,
-    )
-
-
 def latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
     best_rank: tuple[int, int] | None = None
     best_digest: dict[str, str] = {}
@@ -90,6 +78,18 @@ def build_hook_reminders(
             },
         )
     return messages
+
+
+def _latest_ctx_digest_gen(messages: Sequence[Message]) -> int:
+    return max(
+        (
+            gen
+            for msg in messages
+            if isinstance((gen := msg.meta.get(CTX_DIGEST_GEN_KEY)), int)
+            and not isinstance(gen, bool)
+        ),
+        default=0,
+    )
 
 
 def _collect_additions(

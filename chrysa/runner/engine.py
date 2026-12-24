@@ -89,7 +89,9 @@ from chrysa.types.xml import REMINDER_TAG, wrap_tag
 InteractionSpec = InteractionChannel | Literal["durable"] | None
 ObserverSpec = RunObserver | Sequence[RunObserver] | None
 ToolSource = ToolRegistry | ToolProvider | Sequence[Tool]
-_TurnStatus: TypeAlias = Literal["running", "halted", "completed"]
+
+_TurnStatus: TypeAlias = Literal["running", "stopped", "completed"]
+_MAX_COOLDOWN_ENTRIES = 1024
 
 
 class AgentRunner:
@@ -136,8 +138,8 @@ class AgentRunner:
         tools: ToolSource | Unset = UNSET,
         store: BaseSessionStore | Unset = UNSET,
         compactor: BaseCompactor | Unset | None = UNSET,
-        hooks: HookRegistry | Unset | None = UNSET,
-        authorizer: ToolAuthorizer | Unset | None = UNSET,
+        hooks: HookRegistry | Unset = UNSET,
+        authorizer: ToolAuthorizer | Unset = UNSET,
         interaction: InteractionSpec | Unset = UNSET,
         overflow_sink: OverflowSink | Unset | None = UNSET,
         observer: ObserverSpec | Unset = UNSET,
@@ -197,9 +199,7 @@ class AgentRunner:
     ) -> AsyncIterator[RuntimeEvent]:
         ctx = context or RunContext()
         async with self.store.acquire_session(session_id):
-            session = await self.store.get_session(session_id)
-            workspace = await _sync_workspace(self.store, session, ctx)
-            turn = _SessionTurn(self, session_id, workspace, ctx)
+            turn = await self._open_turn(session_id, ctx)
             async for ev in turn.resume(interaction_id, response):
                 yield ev
             async for ev in self._drain_queued_turns(turn):
@@ -242,14 +242,17 @@ class AgentRunner:
         """Offline manual compaction entry point (bypasses token threshold)."""
         ctx = context or RunContext()
         async with self.store.acquire_session(session_id):
-            session = await self.store.get_session(session_id)
-            workspace = await _sync_workspace(self.store, session, ctx)
-            turn = _SessionTurn(self, session_id, workspace, ctx)
+            turn = await self._open_turn(session_id, ctx)
             compacted: CompactedEvent | None = None
             async for ev in turn.compact(force=True, keep_recent=keep_recent):
                 if isinstance(ev, CompactedEvent):
                     compacted = ev
             return compacted
+
+    async def _open_turn(self, session_id: str, ctx: RunContext) -> _SessionTurn:
+        session = await self.store.get_session(session_id)
+        workspace = await _sync_workspace(self.store, session, ctx)
+        return _SessionTurn(self, session_id, workspace, ctx)
 
     async def _drain_queued_turns(
         self, turn: _SessionTurn
@@ -262,8 +265,8 @@ class AgentRunner:
             and (queued := ctx.inbox.drain_queued())
         ):
             turn = _SessionTurn(self, turn.session_id, turn.workspace, ctx)
-            async for ev in turn.run(queued):
-                yield ev
+            async for event in turn.run(queued):
+                yield event
 
 
 @dataclass
@@ -277,45 +280,6 @@ class _LoopState:
     stop_hook_active: bool = False
 
 
-_MAX_COOLDOWN_ENTRIES = 1024
-
-
-@dataclass
-class _CooldownEntry:
-    failures: int = 0
-    until: float = 0.0
-
-
-class _CompactCooldownTracker:
-    def __init__(self) -> None:
-        self._entries: dict[str, _CooldownEntry] = {}
-
-    def is_cooling_down(self, session_id: str, cfg: RunnerConfig) -> bool:
-        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
-            return False
-        entry = self._entries.get(session_id)
-        if entry is None or entry.until <= 0.0:
-            return False
-        if time.monotonic() < entry.until:
-            return True
-        self._entries.pop(session_id, None)
-        return False
-
-    def record_failure(self, session_id: str, cfg: RunnerConfig) -> None:
-        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
-            return
-        entry = self._entries.pop(session_id, None) or _CooldownEntry()
-        entry.failures += 1
-        if entry.failures >= cfg.compact_failure_threshold:
-            entry.until = time.monotonic() + cfg.compact_cooldown
-        self._entries[session_id] = entry
-        if len(self._entries) > _MAX_COOLDOWN_ENTRIES:
-            self._entries.pop(next(iter(self._entries)))
-
-    def record_success(self, session_id: str) -> None:
-        self._entries.pop(session_id, None)
-
-
 @dataclass
 class _SessionTurn:
     """Per-invocation session turn execution bound under ``store.acquire_session``."""
@@ -326,11 +290,11 @@ class _SessionTurn:
     ctx: RunContext
     total_usage: Usage | None = None
     status: _TurnStatus = "running"
-    compact_halted: bool = False
+    compact_suppressed: bool = False
 
     @property
-    def halted(self) -> bool:
-        return self.status != "running"
+    def is_running(self) -> bool:
+        return self.status == "running"
 
     async def run(
         self, user_input: str | UserMessage | Sequence[UserMessage] | None
@@ -339,12 +303,12 @@ class _SessionTurn:
             yield await self.emit(
                 TurnStartEvent(session_id=self.session_id, user_message_id="")
             )
-            async for ev in self.run_loop():
-                yield ev
+            async for event in self.run_loop():
+                yield event
             return
 
         leading, user_msg = _normalize_user_input(user_input)
-        history = await self.load_context_messages()
+        history = await self._load_messages()
         results = await self.runner.hooks.dispatch_collect(
             self.hook_ctx("UserPromptSubmit", (*history, *leading, user_msg))
         )
@@ -361,21 +325,21 @@ class _SessionTurn:
 
         candidate_msg = apply_hook_additions(user_msg, results, (*history, *leading))
         compacted = False
-        async for ev in self.compact(force=False, pending=(*leading, candidate_msg)):
-            compacted = compacted or isinstance(ev, CompactedEvent)
-            yield ev
+        async for event in self.compact(force=False, pending=(*leading, candidate_msg)):
+            compacted = compacted or isinstance(event, CompactedEvent)
+            yield event
 
         final_msg = (
             apply_hook_additions(
                 user_msg,
                 results,
-                (*(await self.load_context_messages()), *leading),
+                (*(await self._load_messages()), *leading),
             )
             if compacted
             else candidate_msg
         )
         persisted = (*leading, final_msg)
-        await self.append_messages(persisted, workspace=self.ctx.workspace)
+        await self._append(persisted, workspace=self.ctx.workspace)
         yield await self.emit(
             TurnStartEvent(
                 session_id=self.session_id,
@@ -383,8 +347,8 @@ class _SessionTurn:
                 messages=persisted,
             )
         )
-        async for ev in self.run_loop(skip_initial_compact=True):
-            yield ev
+        async for event in self.run_loop(skip_initial_compact=True):
+            yield event
 
     async def resume(
         self, interaction_id: str, response: InteractionResponse
@@ -402,56 +366,56 @@ class _SessionTurn:
             )
         )
 
-        context_messages = await self.load_context_messages()
-        dangling = _dangling_tool_calls(context_messages)
-        last_assistant = _last_assistant_message(context_messages)
-        target_pos = {cid: i for i, cid in enumerate(pending.target_call_ids)}
+        messages = await self._load_messages()
+        dangling = _dangling_tool_calls(messages)
+        last_assistant = _last_assistant_message(messages)
 
         if response.stop:
+            target_pos = {cid: i for i, cid in enumerate(pending.tool_call_ids)}
             await store.clear_pending(self.session_id)
             if dangling:
                 stopped_calls = [
                     (
-                        tc,
+                        call,
                         _stopped_call_result(
-                            pending, response, tc, target_pos.get(tc.id)
+                            pending, response, call, target_pos.get(call.id)
                         ),
                     )
-                    for tc in dangling
+                    for call in dangling
                 ]
-                async for ev in self.persist_tool_results(stopped_calls):
-                    yield ev
+                async for event in self.persist_tool_results(stopped_calls):
+                    yield event
             yield await self.emit(self.turn_end(last_assistant))
             return
 
         if pending.stage == "authorize":
-            dangling_by_id = {tc.id: tc for tc in dangling}
-            target_calls: list[ToolCall] = []
+            by_id = {call.id: call for call in dangling}
+            targets: list[ToolCall] = []
             rejected: dict[str, ToolOutcome] = {}
-            for pos, cid in enumerate(pending.target_call_ids):
-                if (call := dangling_by_id.get(cid)) is None:
+            for pos, cid in enumerate(pending.tool_call_ids):
+                if (call := by_id.get(cid)) is None:
                     continue
-                target_calls.append(call)
-                decision = resolve_batch_decision(response, pos)
+                targets.append(call)
+                decision = resolve_batch_decision(response, call.id, pos)
                 if decision not in APPROVE_DECISIONS:
                     rejected[call.id] = rejected_outcome(call, response, decision)
 
-            if target_calls:
-                allow_stop = last_assistant is not None and len(target_calls) == len(
+            if targets:
+                allow_stop = last_assistant is not None and len(targets) == len(
                     last_assistant.tool_calls
                 )
                 async for ev in self.run_tools(
-                    target_calls,
+                    targets,
                     authorized=True,
                     pre_outcomes=rejected,
                     assistant_message=last_assistant,
                     allow_stop=allow_stop,
                 ):
                     yield ev
-                if self.halted:
+                if not self.is_running:
                     return
         elif (
-            call := next((tc for tc in dangling if tc.id == pending.tool_call_id), None)
+            call := next((c for c in dangling if c.id == pending.tool_call_id), None)
         ) is not None:
             async for ev in self.persist_tool_results(
                 [(call, _tool_interaction_result(response))]
@@ -464,10 +428,10 @@ class _SessionTurn:
             )
             return
 
-        if remaining := _dangling_tool_calls(await self.load_context_messages()):
+        if remaining := _dangling_tool_calls(await self._load_messages()):
             async for ev in self.run_tools(remaining, assistant_message=last_assistant):
                 yield ev
-            if self.halted:
+            if not self.is_running:
                 return
 
         async for ev in self.run_loop():
@@ -486,11 +450,11 @@ class _SessionTurn:
 
             if state.compact_due:
                 state.compact_due = False
-                async for ev in self.compact(force=False):
-                    yield ev
+                async for event in self.compact(force=False):
+                    yield event
 
             tools = await self.runner.tools.get_tools()
-            messages = await self.load_context_messages()
+            messages = await self._load_messages()
             if state.tool_truncation_reminder is not None:
                 messages.append(
                     UserMessage.synthetic(
@@ -500,26 +464,26 @@ class _SessionTurn:
             request = self.build_request(messages, tools)
 
             completed: AssistantMessage | None = None
-            async for ev in self._stream_step(request, state):
-                if isinstance(ev, ModelCompletedEvent):
-                    completed = ev.message
+            async for event in self._stream_step(request, state):
+                if isinstance(event, ModelCompletedEvent):
+                    completed = event.message
                 else:
-                    yield ev
+                    yield event
             if completed is None:
                 continue
 
             if completed.finish_reason == "length":
-                async for ev in self._handle_length_truncation(
+                async for event in self._handle_length_truncation(
                     request, completed, state
                 ):
-                    yield ev
-                if self.halted:
+                    yield event
+                if not self.is_running:
                     return
                 continue
 
             state.tool_truncation_reminder = None
 
-            if any(_is_malformed_call(tc) for tc in completed.tool_calls):
+            if any(_is_malformed_call(call) for call in completed.tool_calls):
                 if not state.malformed_retried:
                     state.malformed_retried = True
                     yield await self.emit(
@@ -529,31 +493,33 @@ class _SessionTurn:
                 completed = replace(
                     completed,
                     tool_calls=tuple(
-                        tc for tc in completed.tool_calls if not _is_malformed_call(tc)
+                        call
+                        for call in completed.tool_calls
+                        if not _is_malformed_call(call)
                     ),
                 )
 
             state.malformed_retried = False
             state.last_assistant = completed
-            await self.append_messages([completed])
+            await self._append([completed])
             state.compact_due = True
 
             if not completed.tool_calls:
-                async for ev in self._handle_no_tool_calls(completed, state):
-                    yield ev
-                if self.halted:
+                async for event in self._handle_no_tool_calls(completed, state):
+                    yield event
+                if not self.is_running:
                     return
                 continue
 
-            async for ev in self.run_tools(
+            async for event in self.run_tools(
                 completed.tool_calls, assistant_message=completed
             ):
-                yield ev
-            if self.halted:
+                yield event
+            if not self.is_running:
                 return
 
-            async for ev in self._after_tool_calls(completed.tool_calls):
-                yield ev
+            async for event in self._after_tool_calls(completed.tool_calls):
+                yield event
 
         yield await self.emit(
             ErrorEvent(
@@ -576,7 +542,7 @@ class _SessionTurn:
         cooldowns = self.runner._compact_cooldowns
         cfg = self.runner.config
         if not force and (
-            self.compact_halted or cooldowns.is_cooling_down(self.session_id, cfg)
+            self.compact_suppressed or cooldowns.is_cooling_down(self.session_id, cfg)
         ):
             return
         model_context = await self.runner.store.get_model_context(self.session_id)
@@ -593,13 +559,13 @@ class _SessionTurn:
         )
         if not ok:
             if not force:
-                self.compact_halted = True
+                self.compact_suppressed = True
                 cooldowns.record_failure(self.session_id, cfg)
             yield await self.emit(CompactEndEvent(session_id=self.session_id, ok=False))
             return
 
         if record is not None:
-            self.compact_halted = False
+            self.compact_suppressed = False
             cooldowns.record_success(self.session_id)
             archived = tuple(
                 item.message
@@ -655,15 +621,15 @@ class _SessionTurn:
     ) -> AsyncIterator[RuntimeEvent]:
         batch = ToolBatchExecution(
             turn=self,
-            history=tuple(await self.load_context_messages()),
+            history=tuple(await self._load_messages()),
             tool_map={t.name: t for t in await self.runner.tools.get_tools()},
         )
         task = asyncio.create_task(
             batch.run(calls, authorized=authorized, pre_outcomes=pre_outcomes)
         )
         try:
-            while (ev := await batch.queue.get()) is not None:
-                yield await self.emit(ev)
+            while (event := await batch.queue.get()) is not None:
+                yield await self.emit(event)
             outcomes = await task
         except BaseException:
             task.cancel()
@@ -675,10 +641,10 @@ class _SessionTurn:
             for call, out in zip(calls, outcomes, strict=True)
             if isinstance(out, ToolOutcome)
         ]
-        async for ev in self.persist_tool_results(
+        async for event in self.persist_tool_results(
             [(call, out.result) for call, out in completed]
         ):
-            yield ev
+            yield event
 
         if (
             pause := next(
@@ -700,16 +666,16 @@ class _SessionTurn:
             return
         cfg = self.runner.config
         truncated = await truncate_tool_batch(
-            [(call.name, call.id, res) for call, res in completed],
+            [(call.name, call.id, result) for call, result in completed],
             tool_max_bytes=cfg.tool_max_bytes,
             round_max_bytes=cfg.round_max_bytes,
             sink=self.runner.overflow_sink,
         )
         results = [
-            to_result_message(call, res)
-            for (call, _), res in zip(completed, truncated, strict=True)
+            to_result_message(call, result)
+            for (call, _), result in zip(completed, truncated, strict=True)
         ]
-        await self.append_messages(results)
+        await self._append(results)
         for (call, _), msg in zip(completed, results, strict=True):
             await self.runner.observer.on_tool_end(self.session_id, call, msg)
             yield await self.emit(
@@ -719,25 +685,10 @@ class _SessionTurn:
     async def emit(self, event: RuntimeEvent) -> RuntimeEvent:
         if isinstance(event, CompactedEvent):
             self.total_usage = _add_usage(self.total_usage, event.usage)
-        elif (
-            isinstance(event, (RunPausedEvent, TurnEndEvent))
-            and self.status == "running"
-        ):
-            self.status = "halted"
+        elif isinstance(event, (RunPausedEvent, TurnEndEvent)) and self.is_running:
+            self.status = "stopped"
         await self.runner.observer.on_event(self.session_id, event)
         return event
-
-    async def append_messages(
-        self, messages: Sequence[Message], *, workspace: str | None = None
-    ) -> None:
-        await self.runner.store.append_messages(
-            self.session_id, messages, workspace=workspace
-        )
-
-    async def load_context_messages(self) -> list[Message]:
-        return list(
-            (await self.runner.store.get_model_context(self.session_id)).messages
-        )
 
     def hook_ctx(
         self,
@@ -772,6 +723,18 @@ class _SessionTurn:
             usage=self.total_usage,
         )
 
+    async def _append(
+        self, messages: Sequence[Message], *, workspace: str | None = None
+    ) -> None:
+        await self.runner.store.append_messages(
+            self.session_id, messages, workspace=workspace
+        )
+
+    async def _load_messages(self) -> list[Message]:
+        return list(
+            (await self.runner.store.get_model_context(self.session_id)).messages
+        )
+
     async def _stream_step(
         self, request: ModelRequest, state: _LoopState
     ) -> AsyncIterator[RuntimeEvent | ModelCompletedEvent]:
@@ -783,39 +746,39 @@ class _SessionTurn:
         completed: AssistantMessage | None = None
 
         try:
-            async for ev in model.stream(request):
-                if isinstance(ev, ModelCompletedEvent):
-                    completed = ev.message
+            async for event in model.stream(request):
+                if isinstance(event, ModelCompletedEvent):
+                    completed = event.message
                     continue
-                if isinstance(ev, TextDeltaEvent):
-                    text.append(ev.delta)
-                elif isinstance(ev, ThinkingDeltaEvent):
-                    thinking.append(ev.delta)
-                yield await self.emit(ev)
-        except PromptTooLongError as err:
-            await observer.on_error(self.session_id, err)
+                if isinstance(event, TextDeltaEvent):
+                    text.append(event.delta)
+                elif isinstance(event, ThinkingDeltaEvent):
+                    thinking.append(event.delta)
+                yield await self.emit(event)
+        except PromptTooLongError as exc:
+            await observer.on_error(self.session_id, exc)
             if not state.overflow_retried:
                 compacted = False
-                async for ev in self.compact(force=True):
-                    compacted = compacted or isinstance(ev, CompactedEvent)
-                    yield ev
+                async for event in self.compact(force=True):
+                    compacted = compacted or isinstance(event, CompactedEvent)
+                    yield event
                 if compacted:
                     state.overflow_retried = True
                     return
-            yield await self.emit(ErrorEvent(message=str(err), code="prompt_too_long"))
+            yield await self.emit(ErrorEvent(message=str(exc), code="prompt_too_long"))
             raise
-        except TransientModelError as err:
-            await observer.on_error(self.session_id, err)
+        except TransientModelError as exc:
+            await observer.on_error(self.session_id, exc)
             cfg = self.runner.config
             if (
                 state.retries < cfg.max_retries
-                and (delay := _compute_retry_delay(err, cfg, state.retries + 1))
+                and (delay := _compute_retry_delay(exc, cfg, state.retries + 1))
                 is not None
             ):
                 state.retries += 1
                 reason: RollbackReason = (
                     "rate_limit"
-                    if isinstance(err, RateLimitError)
+                    if isinstance(exc, RateLimitError)
                     else "transient_error"
                 )
                 yield await self.emit(
@@ -825,14 +788,14 @@ class _SessionTurn:
                     await asyncio.sleep(delay)
                 return
             yield await self.emit(
-                ErrorEvent(message=str(err), code=err.code or type(err).__name__)
+                ErrorEvent(message=str(exc), code=exc.code or type(exc).__name__)
             )
             raise
         except asyncio.CancelledError:
             if (
                 partial := _interrupted_reply(text, thinking, model.origin)
             ) is not None:
-                await self.append_messages([partial])
+                await self._append([partial])
             raise
         except Exception as exc:
             await observer.on_error(self.session_id, exc)
@@ -881,7 +844,7 @@ class _SessionTurn:
         continue_msg = UserMessage.synthetic(
             wrap_tag(REMINDER_TAG, _render_limit_prompt(cfg.continue_prompt, limit))
         )
-        await self.append_messages([completed, continue_msg])
+        await self._append([completed, continue_msg])
         yield await self.emit(OutputTruncatedEvent(message=completed, max_tokens=limit))
 
     async def _handle_no_tool_calls(
@@ -891,25 +854,23 @@ class _SessionTurn:
             yield interjection
             return
 
-        context_messages = await self.load_context_messages()
+        history = await self._load_messages()
         stop_result = await self.runner.hooks.dispatch_first(
             self.hook_ctx(
                 "Stop",
-                context_messages,
+                history,
                 {"stop_hook_active": state.stop_hook_active},
             )
         )
         if isinstance(stop_result, HookBlock):
             state.stop_hook_active = True
             reason = stop_result.reason.strip() or "Stop blocked by hook. Continue."
-            await self.append_messages(
-                [UserMessage.synthetic(wrap_tag(REMINDER_TAG, reason))]
-            )
+            await self._append([UserMessage.synthetic(wrap_tag(REMINDER_TAG, reason))])
             return
 
-        if reminders := build_hook_reminders([stop_result], context_messages):
+        if reminders := build_hook_reminders([stop_result], history):
             state.stop_hook_active = True
-            await self.append_messages(reminders)
+            await self._append(reminders)
             return
 
         if (interjection := await self._flush_interjections()) is not None:
@@ -922,31 +883,33 @@ class _SessionTurn:
     async def _after_tool_calls(
         self, tool_calls: Sequence[ToolCall]
     ) -> AsyncIterator[RuntimeEvent]:
-        context_messages = await self.load_context_messages()
+        history = await self._load_messages()
         post_results = await self.runner.hooks.dispatch_collect(
             self.hook_ctx(
                 "PostToolUse",
-                context_messages,
+                history,
                 {
                     "tool_calls": [
-                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                        for tc in tool_calls
+                        {"id": call.id, "name": call.name, "arguments": call.arguments}
+                        for call in tool_calls
                     ]
                 },
             )
         )
         interjection = self._drain_interjections()
         follow_ups = [
-            *build_hook_reminders(post_results, context_messages),
+            *build_hook_reminders(post_results, history),
             *(interjection.messages if interjection is not None else ()),
         ]
         if follow_ups:
-            await self.append_messages(follow_ups)
+            await self._append(follow_ups)
         if interjection is not None:
             yield await self.emit(interjection)
 
     def _drain_interjections(self) -> InterjectionEvent | None:
-        items = self.ctx.inbox.drain() if self.ctx.inbox is not None else []
+        items = (
+            self.ctx.inbox.drain_interjections() if self.ctx.inbox is not None else []
+        )
         return (
             InterjectionEvent(session_id=self.session_id, messages=tuple(items))
             if items
@@ -956,7 +919,7 @@ class _SessionTurn:
     async def _flush_interjections(self) -> InterjectionEvent | None:
         if (interjection := self._drain_interjections()) is None:
             return None
-        await self.append_messages(interjection.messages)
+        await self._append(interjection.messages)
         return await self.emit(interjection)
 
     async def _run_compactor(
@@ -989,6 +952,42 @@ class _SessionTurn:
         return False, None
 
 
+@dataclass
+class _CooldownEntry:
+    failures: int = 0
+    until: float = 0.0
+
+
+class _CompactCooldownTracker:
+    def __init__(self) -> None:
+        self._entries: dict[str, _CooldownEntry] = {}
+
+    def is_cooling_down(self, session_id: str, cfg: RunnerConfig) -> bool:
+        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
+            return False
+        entry = self._entries.get(session_id)
+        if entry is None or entry.until <= 0.0:
+            return False
+        if time.monotonic() < entry.until:
+            return True
+        self._entries.pop(session_id, None)
+        return False
+
+    def record_failure(self, session_id: str, cfg: RunnerConfig) -> None:
+        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
+            return
+        entry = self._entries.pop(session_id, None) or _CooldownEntry()
+        entry.failures += 1
+        if entry.failures >= cfg.compact_failure_threshold:
+            entry.until = time.monotonic() + cfg.compact_cooldown
+        self._entries[session_id] = entry
+        if len(self._entries) > _MAX_COOLDOWN_ENTRIES:
+            self._entries.pop(next(iter(self._entries)))
+
+    def record_success(self, session_id: str) -> None:
+        self._entries.pop(session_id, None)
+
+
 async def _collect_result(
     session_id: str, stream: AsyncIterator[RuntimeEvent], ctx: RunContext
 ) -> RunResult:
@@ -997,15 +996,15 @@ async def _collect_result(
     paused: PendingInteraction | None = None
     total_usage: Usage | None = None
     try:
-        async for ev in stream:
-            events.append(ev)
-            if isinstance(ev, TurnStartEvent):
+        async for event in stream:
+            events.append(event)
+            if isinstance(event, TurnStartEvent):
                 ended = None
-            elif isinstance(ev, TurnEndEvent):
-                ended = ev
-                total_usage = _add_usage(total_usage, ev.usage)
-            elif isinstance(ev, RunPausedEvent):
-                paused = ev.pending
+            elif isinstance(event, TurnEndEvent):
+                ended = event
+                total_usage = _add_usage(total_usage, event.usage)
+            elif isinstance(event, RunPausedEvent):
+                paused = event.pending
     finally:
         if callable(aclose := getattr(stream, "aclose", None)):
             await aclose()
@@ -1030,13 +1029,13 @@ async def _recover_stale_state(store: BaseSessionStore, session_id: str) -> bool
         session_id,
         [
             ToolResultMessage.from_content(
-                tc.id,
-                tc.name,
+                call.id,
+                call.name,
                 "Previous run ended before this tool call completed.",
                 is_error=True,
                 meta={SYNTHETIC_META_KEY: True},
             )
-            for tc in dangling
+            for call in dangling
         ],
     )
     return True
@@ -1120,7 +1119,7 @@ def _dangling_tool_calls(messages: Sequence[Message]) -> list[ToolCall]:
         idx -= 1
     if idx < 0 or not isinstance(messages[idx], AssistantMessage):
         return []
-    return [tc for tc in messages[idx].tool_calls if tc.id not in answered]
+    return [call for call in messages[idx].tool_calls if call.id not in answered]
 
 
 def _is_malformed_call(call: ToolCall) -> bool:
@@ -1147,7 +1146,7 @@ def _stopped_call_result(
         return ToolResult.error("Turn stopped.")
     if pending.stage == "authorize":
         return rejected_outcome(
-            call, response, resolve_batch_decision(response, batch_pos)
+            call, response, resolve_batch_decision(response, call.id, batch_pos)
         ).result
     return _tool_interaction_result(response)
 
@@ -1177,10 +1176,10 @@ def _add_usage(total: Usage | None, delta: Usage | None) -> Usage | None:
 
 
 def _compute_retry_delay(
-    err: TransientModelError, cfg: RunnerConfig, attempt: int
+    exc: TransientModelError, cfg: RunnerConfig, attempt: int
 ) -> float | None:
-    if err.retry_after is not None:
-        return err.retry_after if err.retry_after <= cfg.retry_max_delay else None
+    if exc.retry_after is not None:
+        return exc.retry_after if exc.retry_after <= cfg.retry_max_delay else None
     cap = min(cfg.retry_delay * (2 ** (attempt - 1)), cfg.retry_max_delay)
     return random.uniform(cap * 0.5, cap) if cap > 0 else 0.0
 

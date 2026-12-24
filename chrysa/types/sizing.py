@@ -63,7 +63,7 @@ def estimate_tokens(size_bytes: int) -> int:
     return size_bytes // BYTES_PER_TOKEN
 
 
-def truncate_text_to_max_bytes(text: str, max_bytes: int) -> str:
+def truncate_utf8(text: str, max_bytes: int) -> str:
     if max_bytes <= 0:
         raise ValueError("max_bytes must be > 0")
     encoded = text.encode("utf-8")
