@@ -6,6 +6,7 @@ import pytest
 
 from chrysa import (
     AgentRunner,
+    Allow,
     Ask,
     AssistantMessage,
     BaseModelClient,
@@ -15,6 +16,7 @@ from chrysa import (
     DrainToken,
     DurableInteractionChannel,
     ErrorEvent,
+    HookAdditionalContext,
     HookBlock,
     HookContext,
     HookRegistry,
@@ -28,6 +30,7 @@ from chrysa import (
     RateLimitError,
     RunContext,
     RunnerConfig,
+    RunPausedEvent,
     TextBlock,
     TextDeltaEvent,
     ToolCall,
@@ -36,6 +39,7 @@ from chrysa import (
     TransientModelError,
     TurnEndEvent,
     TurnRollbackEvent,
+    TurnStartEvent,
     Usage,
     UsageEvent,
     UserMessage,
@@ -556,3 +560,303 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
         ),
     )
     assert stopped_resume.usage is None
+
+
+def test_inbox_queue_mutations_and_promotion() -> None:
+    inbox = Inbox()
+    q1 = inbox.push("first draft", mode="queue")
+    q2 = inbox.push(
+        UserMessage.from_content(
+            "second",
+            injected="<ctx>keep</ctx>",
+            meta={"source": "ui", "is_interjection": True},
+        ),
+        mode="queue",
+    )
+    q3 = inbox.push("third", mode="queue")
+
+    assert [m.id for m in inbox.queued] == [q1.id, q2.id, q3.id]
+    assert q1.meta == {"is_queued": True}
+    assert q2.meta == {"source": "ui", "is_queued": True}
+
+    updated_q1 = inbox.update(q1.id, "first edited")
+    assert updated_q1 is not None
+    assert updated_q1.id == q1.id
+    assert text_content(updated_q1) == "first edited"
+    assert updated_q1.meta == {"is_queued": True}
+
+    updated_q2_text = inbox.update(q2.id, "second text only")
+    assert updated_q2_text is not None and updated_q2_text.injected == q2.injected
+
+    updated_q2 = inbox.update(
+        q2.id,
+        UserMessage.from_content(
+            [TextBlock("second replaced")],
+            id="ignored-id",
+            meta={"custom": 1, "is_interjection": True},
+        ),
+    )
+    assert updated_q2 is not None
+    assert updated_q2.id == q2.id
+    assert updated_q2.meta == {"custom": 1, "is_queued": True}
+    assert [m.id for m in inbox.queued] == [q1.id, q2.id, q3.id]
+
+    removed = inbox.remove(q2.id)
+    assert removed == updated_q2
+    assert inbox.remove(q2.id) is None
+    assert inbox.update(q2.id, "gone") is None
+    assert [m.id for m in inbox.queued] == [q1.id, q3.id]
+
+    promoted = inbox.promote(q3.id)
+    assert promoted is not None
+    assert promoted.id == q3.id
+    assert promoted.meta == {"is_interjection": True}
+    assert inbox.promote(q3.id) is None
+    assert [m.id for m in inbox.queued] == [q1.id]
+
+    assert inbox.drain() == [promoted]
+    assert inbox.drain_queued() == [updated_q1]
+    assert inbox.queued == ()
+    assert inbox.update(q1.id, "too late") is None
+
+
+async def test_inbox_queued_batch_chaining_hooks_and_usage() -> None:
+    inbox = Inbox()
+    q_ids: dict[str, str] = {}
+    stop_calls = 0
+
+    @tool
+    def work_tool() -> str:
+        q1 = inbox.push("Q1 raw", mode="queue")
+        q2 = inbox.push("Q2 deleted", mode="queue")
+        q3 = inbox.push("Q3 keep", mode="queue")
+        q4 = inbox.push("Q4 promote in stop", mode="queue")
+        inbox.push("I1 steer now", mode="interject")
+        inbox.update(q1.id, "Q1 refined")
+        inbox.remove(q2.id)
+        q_ids.update(q1=q1.id, q3=q3.id, q4=q4.id)
+        return "tool-ok"
+
+    @tool
+    def followup_tool() -> str:
+        assert inbox.update(q_ids["q1"], "already dequeued") is None
+        inbox.push("Q5 wave two", mode="queue")
+        return "followup-ok"
+
+    hooks = HookRegistry()
+
+    @hooks.on("UserPromptSubmit")
+    def on_submit(ctx: HookContext):
+        return HookAdditionalContext(text=f"turn-msgs={len(ctx.messages)}")
+
+    @hooks.on("Stop")
+    async def on_stop(ctx: HookContext):
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls == 1:
+            return HookBlock(reason="Verify before finishing turn 1.")
+        if stop_calls == 2:
+            inbox.promote(q_ids["q4"])
+        return None
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c1", name="work_tool"),),
+                usage=Usage(input_tokens=10, output_tokens=5, total_tokens=15),
+            ),
+            ScriptedTurn(
+                text="After interjection, ready to stop.",
+                usage=Usage(input_tokens=20, output_tokens=5, total_tokens=25),
+            ),
+            ScriptedTurn(
+                text="Verified turn 1.",
+                usage=Usage(input_tokens=25, output_tokens=5, total_tokens=30),
+            ),
+            ScriptedTurn(
+                text="Handled promoted Q4, turn 1 done.",
+                usage=Usage(input_tokens=30, output_tokens=10, total_tokens=40),
+            ),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="c2", name="followup_tool"),),
+                usage=Usage(input_tokens=40, output_tokens=10, total_tokens=50),
+            ),
+            ScriptedTurn(
+                text="Turn 2 complete.",
+                usage=Usage(input_tokens=50, output_tokens=10, total_tokens=60),
+            ),
+            ScriptedTurn(
+                text="Turn 3 wave two complete.",
+                usage=Usage(input_tokens=60, output_tokens=15, total_tokens=75),
+            ),
+        ]
+    )
+    store = InMemorySessionStore()
+    runner = AgentRunner(
+        model=model, store=store, tools=[work_tool, followup_tool], hooks=hooks
+    )
+    res = await runner.run_to_completion(
+        "t-queue-chain", "Task 1", context=RunContext(inbox=inbox)
+    )
+
+    assert inbox.queued == ()
+    assert (
+        res.assistant_message
+        and text_content(res.assistant_message) == "Turn 3 wave two complete."
+    )
+    assert res.usage == Usage(input_tokens=235, output_tokens=60, total_tokens=295)
+
+    interjections = [e for e in res.events if isinstance(e, InterjectionEvent)]
+    assert [[text_content(m) for m in ev.messages] for ev in interjections] == [
+        ["I1 steer now"],
+        ["Q4 promote in stop"],
+    ]
+    assert interjections[1].messages[0].id == q_ids["q4"]
+
+    turn_starts = [e for e in res.events if isinstance(e, TurnStartEvent)]
+    assert len(turn_starts) == 3
+    assert [text_content(m) for m in turn_starts[0].messages] == ["Task 1"]
+    assert [m.id for m in turn_starts[1].messages] == [q_ids["q1"], q_ids["q3"]]
+    assert [text_content(m) for m in turn_starts[1].messages] == [
+        "Q1 refined",
+        "Q3 keep",
+    ]
+    assert turn_starts[1].user_message_id == q_ids["q3"]
+    assert "<system-reminder>" in text_content(
+        turn_starts[1].messages[-1], include_injected=True
+    )
+    assert [text_content(m) for m in turn_starts[2].messages] == ["Q5 wave two"]
+
+    turn_ends = [e for e in res.events if isinstance(e, TurnEndEvent)]
+    assert [e.usage for e in turn_ends] == [
+        Usage(input_tokens=85, output_tokens=25, total_tokens=110),
+        Usage(input_tokens=90, output_tokens=20, total_tokens=110),
+        Usage(input_tokens=60, output_tokens=15, total_tokens=75),
+    ]
+
+
+async def test_inbox_queue_preserved_on_pause_stop_drain_and_error() -> None:
+    @tool
+    def gated() -> str:
+        return "gated-ok"
+
+    class _AskGated:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            if call.name == "gated":
+                return Ask(InteractionRequest(kind="tool_approval"))
+            return Allow()
+
+    store = InMemorySessionStore()
+    inbox = Inbox()
+    q_resume = inbox.push("Run after resume", mode="queue")
+    runner = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(
+                    tool_calls=(ToolCall(id="cg1", name="gated"),),
+                    usage=Usage(input_tokens=10, output_tokens=5, total_tokens=15),
+                ),
+                ScriptedTurn(
+                    text="Turn 1 resumed done.",
+                    usage=Usage(input_tokens=15, output_tokens=5, total_tokens=20),
+                ),
+                ScriptedTurn(
+                    tool_calls=(ToolCall(id="cg2", name="gated"),),
+                    usage=Usage(input_tokens=20, output_tokens=5, total_tokens=25),
+                ),
+            ]
+        ),
+        store=store,
+        tools=[gated],
+        authorizer=_AskGated(),
+        interaction="durable",
+    )
+    ctx = RunContext(inbox=inbox)
+    paused1 = await runner.run_to_completion("t-q-pause", "Start", context=ctx)
+    assert paused1.paused is not None
+    assert [m.id for m in inbox.queued] == [q_resume.id]
+
+    resumed = await runner.resume_to_completion(
+        "t-q-pause",
+        paused1.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused1.paused.interaction_id, decision="approve"
+        ),
+        context=ctx,
+    )
+    assert inbox.queued == ()
+    assert resumed.paused is not None
+    assert resumed.paused.tool_call_id == "cg2"
+    assert resumed.assistant_message is None
+    assert resumed.usage == Usage(input_tokens=15, output_tokens=5, total_tokens=20)
+    assert any(
+        isinstance(e, RunPausedEvent) and e.pending.tool_call_id == "cg2"
+        for e in resumed.events
+    )
+
+    q_after_stop = inbox.push("Should stay queued on stop=True", mode="queue")
+    stopped = await runner.resume_to_completion(
+        "t-q-pause",
+        resumed.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=resumed.paused.interaction_id,
+            decision="cancel",
+            stop=True,
+        ),
+        context=ctx,
+    )
+    assert (
+        stopped.assistant_message is not None
+        and stopped.assistant_message.tool_calls[0].id == "cg2"
+    )
+    assert [m.id for m in inbox.queued] == [q_after_stop.id]
+
+    @tool
+    def plain_tool() -> str:
+        return "ok"
+
+    inbox_err = Inbox()
+    q_err = inbox_err.push("Do not run after max_iterations", mode="queue")
+    err_runner = AgentRunner(
+        model=FakeModelClient(
+            [ScriptedTurn(tool_calls=(ToolCall(id="c_loop", name="plain_tool"),))]
+        ),
+        tools=[plain_tool],
+        config=RunnerConfig(max_iterations=1),
+    )
+    err_res = await err_runner.run_to_completion(
+        "t-q-err",
+        "loop",
+        context=RunContext(inbox=inbox_err),
+    )
+    assert any(
+        isinstance(e, ErrorEvent) and e.code == "max_iterations" for e in err_res.events
+    )
+    assert [m.id for m in inbox_err.queued] == [q_err.id]
+
+    inbox_drain = Inbox()
+    drain_tok = DrainToken()
+    q_drain = inbox_drain.push("Do not run when draining", mode="queue")
+    drain_hooks = HookRegistry()
+
+    @drain_hooks.on("Stop")
+    def stop_and_drain(ctx: HookContext):
+        drain_tok.request_drain("shutdown")
+        return None
+
+    drain_runner = AgentRunner(
+        model=FakeModelClient([ScriptedTurn(text="Turn 1 done right before drain")]),
+        hooks=drain_hooks,
+    )
+    drain_res = await drain_runner.run_to_completion(
+        "t-q-drain",
+        "go",
+        context=RunContext(inbox=inbox_drain, drain_token=drain_tok),
+    )
+    assert drain_res.drained is True
+    assert (
+        drain_res.assistant_message
+        and text_content(drain_res.assistant_message)
+        == "Turn 1 done right before drain"
+    )
+    assert [m.id for m in inbox_drain.queued] == [q_drain.id]

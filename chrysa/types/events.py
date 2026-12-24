@@ -16,6 +16,7 @@ from chrysa.types.messages import (
 class TurnStartEvent:
     session_id: str
     user_message_id: str
+    messages: tuple[UserMessage, ...] = ()
 
 
 @dataclass(frozen=True)

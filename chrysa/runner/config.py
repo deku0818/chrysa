@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal, TypeAlias
 
 from chrysa.types.events import RuntimeEvent
 from chrysa.types.interaction import PendingInteraction
-from chrysa.types.messages import AssistantMessage, Usage, UserMessage
+from chrysa.types.messages import AssistantMessage, ContentBlock, Usage, UserMessage
+
+InboxMode: TypeAlias = Literal["interject", "queue"]
 
 DEFAULT_CONTINUE_PROMPT = (
     "上一条回复因达到单次输出长度上限{limit_hint}而中断。"
@@ -93,21 +96,93 @@ class DrainToken:
         await self._event.wait()
 
 
+def _tag_mode_meta(meta: dict[str, Any], mode: InboxMode) -> dict[str, Any]:
+    cleaned = {
+        k: v for k, v in meta.items() if k not in ("is_interjection", "is_queued")
+    }
+    cleaned["is_interjection" if mode == "interject" else "is_queued"] = True
+    return cleaned
+
+
 class Inbox:
-    """Queue for mid-run user interjections delivered at step boundaries."""
+    """Dual queue for mid-run interjections and post-turn queued follow-ups."""
 
     def __init__(self) -> None:
-        self._items: deque[UserMessage] = deque()
+        self._interjections: deque[UserMessage] = deque()
+        self._queued: deque[UserMessage] = deque()
 
-    def push(self, message: str | UserMessage) -> UserMessage:
+    @property
+    def queued(self) -> tuple[UserMessage, ...]:
+        return tuple(self._queued)
+
+    def push(
+        self,
+        message: str | UserMessage,
+        *,
+        mode: InboxMode = "interject",
+    ) -> UserMessage:
+        if mode not in ("interject", "queue"):
+            raise ValueError(f"Unsupported inbox mode: {mode!r}")
         base = (
             UserMessage.from_content(message) if isinstance(message, str) else message
         )
-        msg = replace(base, meta={**base.meta, "is_interjection": True})
-        self._items.append(msg)
+        msg = replace(base, meta=_tag_mode_meta(base.meta, mode))
+        if mode == "interject":
+            self._interjections.append(msg)
+        else:
+            self._queued.append(msg)
         return msg
 
+    def _queued_index(self, message_id: str) -> int | None:
+        return next(
+            (i for i, msg in enumerate(self._queued) if msg.id == message_id), None
+        )
+
+    def update(
+        self,
+        message_id: str,
+        content: str | Sequence[ContentBlock] | UserMessage,
+    ) -> UserMessage | None:
+        if (idx := self._queued_index(message_id)) is None:
+            return None
+        existing = self._queued[idx]
+        updated = (
+            replace(
+                content,
+                id=existing.id,
+                meta=_tag_mode_meta(content.meta, "queue"),
+            )
+            if isinstance(content, UserMessage)
+            else UserMessage.from_content(
+                content,
+                injected=existing.injected,
+                id=existing.id,
+                meta=existing.meta,
+            )
+        )
+        self._queued[idx] = updated
+        return updated
+
+    def remove(self, message_id: str) -> UserMessage | None:
+        if (idx := self._queued_index(message_id)) is None:
+            return None
+        removed = self._queued[idx]
+        del self._queued[idx]
+        return removed
+
+    def promote(self, message_id: str) -> UserMessage | None:
+        if (removed := self.remove(message_id)) is None:
+            return None
+        promoted = replace(removed, meta=_tag_mode_meta(removed.meta, "interject"))
+        self._interjections.append(promoted)
+        return promoted
+
     def drain(self) -> list[UserMessage]:
-        out = list(self._items)
-        self._items.clear()
+        out = list(self._interjections)
+        self._interjections.clear()
+        return out
+
+    def drain_queued(self) -> list[UserMessage]:
+        out = list(self._queued)
+        self._queued.clear()
         return out

@@ -6,7 +6,7 @@ import random
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from chrysa.compact.base import BaseCompactor
 from chrysa.hooks.dispatch import HookRegistry
@@ -89,6 +89,7 @@ from chrysa.types.xml import REMINDER_TAG, wrap_tag
 InteractionSpec = InteractionChannel | Literal["durable"] | None
 ObserverSpec = RunObserver | Sequence[RunObserver] | None
 ToolSource = ToolRegistry | ToolProvider | Sequence[Tool]
+_TurnStatus: TypeAlias = Literal["running", "halted", "completed"]
 
 
 class AgentRunner:
@@ -183,6 +184,8 @@ class AgentRunner:
                 await _sync_workspace(self.store, session, ctx)
             async for ev in turn.run(user_input):
                 yield ev
+            async for ev in self._drain_queued_turns(turn):
+                yield ev
 
     async def resume(
         self,
@@ -198,6 +201,8 @@ class AgentRunner:
             workspace = await _sync_workspace(self.store, session, ctx)
             turn = _SessionTurn(self, session_id, workspace, ctx)
             async for ev in turn.resume(interaction_id, response):
+                yield ev
+            async for ev in self._drain_queued_turns(turn):
                 yield ev
 
     async def run_to_completion(
@@ -245,6 +250,20 @@ class AgentRunner:
                 if isinstance(ev, CompactedEvent):
                     compacted = ev
             return compacted
+
+    async def _drain_queued_turns(
+        self, turn: _SessionTurn
+    ) -> AsyncIterator[RuntimeEvent]:
+        ctx = turn.ctx
+        while (
+            ctx.inbox is not None
+            and turn.status == "completed"
+            and not (ctx.drain_token is not None and ctx.drain_token.is_draining)
+            and (queued := ctx.inbox.drain_queued())
+        ):
+            turn = _SessionTurn(self, turn.session_id, turn.workspace, ctx)
+            async for ev in turn.run(queued):
+                yield ev
 
 
 @dataclass
@@ -306,8 +325,12 @@ class _SessionTurn:
     workspace: str
     ctx: RunContext
     total_usage: Usage | None = None
-    halted: bool = False
+    status: _TurnStatus = "running"
     compact_halted: bool = False
+
+    @property
+    def halted(self) -> bool:
+        return self.status != "running"
 
     async def run(
         self, user_input: str | UserMessage | Sequence[UserMessage] | None
@@ -351,9 +374,14 @@ class _SessionTurn:
             if compacted
             else candidate_msg
         )
-        await self.append_messages([*leading, final_msg], workspace=self.ctx.workspace)
+        persisted = (*leading, final_msg)
+        await self.append_messages(persisted, workspace=self.ctx.workspace)
         yield await self.emit(
-            TurnStartEvent(session_id=self.session_id, user_message_id=final_msg.id)
+            TurnStartEvent(
+                session_id=self.session_id,
+                user_message_id=final_msg.id,
+                messages=persisted,
+            )
         )
         async for ev in self.run_loop(skip_initial_compact=True):
             yield ev
@@ -691,8 +719,11 @@ class _SessionTurn:
     async def emit(self, event: RuntimeEvent) -> RuntimeEvent:
         if isinstance(event, CompactedEvent):
             self.total_usage = _add_usage(self.total_usage, event.usage)
-        elif isinstance(event, (RunPausedEvent, TurnEndEvent)):
-            self.halted = True
+        elif (
+            isinstance(event, (RunPausedEvent, TurnEndEvent))
+            and self.status == "running"
+        ):
+            self.status = "halted"
         await self.runner.observer.on_event(self.session_id, event)
         return event
 
@@ -856,9 +887,8 @@ class _SessionTurn:
     async def _handle_no_tool_calls(
         self, completed: AssistantMessage, state: _LoopState
     ) -> AsyncIterator[RuntimeEvent]:
-        if (interjection := self._drain_interjections()) is not None:
-            await self.append_messages(interjection.messages)
-            yield await self.emit(interjection)
+        if (interjection := await self._flush_interjections()) is not None:
+            yield interjection
             return
 
         context_messages = await self.load_context_messages()
@@ -882,6 +912,11 @@ class _SessionTurn:
             await self.append_messages(reminders)
             return
 
+        if (interjection := await self._flush_interjections()) is not None:
+            yield interjection
+            return
+
+        self.status = "completed"
         yield await self.emit(self.turn_end(completed))
 
     async def _after_tool_calls(
@@ -917,6 +952,12 @@ class _SessionTurn:
             if items
             else None
         )
+
+    async def _flush_interjections(self) -> InterjectionEvent | None:
+        if (interjection := self._drain_interjections()) is None:
+            return None
+        await self.append_messages(interjection.messages)
+        return await self.emit(interjection)
 
     async def _run_compactor(
         self, model_context: ModelContext, *, force: bool, keep_recent: bool = True
@@ -954,11 +995,15 @@ async def _collect_result(
     events: list[RuntimeEvent] = []
     ended: TurnEndEvent | None = None
     paused: PendingInteraction | None = None
+    total_usage: Usage | None = None
     try:
         async for ev in stream:
             events.append(ev)
-            if isinstance(ev, TurnEndEvent):
+            if isinstance(ev, TurnStartEvent):
+                ended = None
+            elif isinstance(ev, TurnEndEvent):
                 ended = ev
+                total_usage = _add_usage(total_usage, ev.usage)
             elif isinstance(ev, RunPausedEvent):
                 paused = ev.pending
     finally:
@@ -969,7 +1014,7 @@ async def _collect_result(
         assistant_message=ended.assistant_message if ended else None,
         paused=paused,
         drained=ctx.drain_token is not None and ctx.drain_token.is_draining,
-        usage=ended.usage if ended else None,
+        usage=total_usage,
         events=tuple(events),
     )
 
