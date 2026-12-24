@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from chrysa.compact.base import BaseCompactor
 from chrysa.llm.base import BaseModelClient, ModelRequest, PromptTooLongError
-from chrysa.stores.base import CompactionRecord, ModelContext
+from chrysa.stores.base import CompactionRecord, ModelContext, StoredMessage
 from chrysa.types.messages import (
     AssistantMessage,
     ContentBlock,
@@ -13,11 +13,17 @@ from chrysa.types.messages import (
     ImageBlock,
     Message,
     TextBlock,
+    ToolResultMessage,
     UserMessage,
     has_media,
     text_content,
 )
-from chrysa.types.sizing import context_window_tokens
+from chrysa.types.sizing import (
+    PRE_COMPACT_USAGE_IDS_KEY,
+    context_window_tokens,
+    estimate_tokens,
+    message_size,
+)
 from chrysa.types.xml import COMPACT_TAG, wrap_tag
 
 DEFAULT_COMPACT_PROMPT = (
@@ -36,32 +42,39 @@ DEFAULT_COMPACT_PROMPT = (
     "保持简洁、有条理，以便后续模型直接接手。只输出摘要，不继续执行对话中的任务，不调用工具。"
 )
 
+_MAX_KEEP_WINDOW_FRACTION = 0.20
+_MIN_TRIGGER_WINDOW_FRACTION = 0.50
+
 
 class Compactor(BaseCompactor):
-    """Compacts all active conversation history into a single summary carrier
-    by reusing the main loop's exact model and request prefix.
-
-    Trigger threshold is configured as a fraction of ``model.context_window``.
-    If compaction itself hits PromptTooLongError, it degrades in two stages:
-    1. Strip image/document blocks to placeholders (once).
-    2. Drop head API rounds by ``drop_ratio`` up to ``overflow_retries`` times.
+    """Compacts older conversation history into a summary carrier while
+    retaining recent atomic rounds within ``keep_recent_tokens`` and reusing
+    the main loop's request prefix for KV cache hits.
     """
 
     def __init__(
         self,
         *,
-        threshold: float = 0.8,
+        threshold: float = 0.85,
+        reserve_tokens: int = 24_000,
+        keep_recent_tokens: int = 20_000,
         overflow_retries: int = 3,
         drop_ratio: float = 0.25,
         compact_prompt: str = DEFAULT_COMPACT_PROMPT,
     ) -> None:
         if not 0 < threshold <= 1.0:
             raise ValueError("threshold must be in (0, 1.0]")
+        if reserve_tokens < 0:
+            raise ValueError("reserve_tokens must be >= 0")
+        if keep_recent_tokens < 0:
+            raise ValueError("keep_recent_tokens must be >= 0")
         if overflow_retries < 0:
             raise ValueError("overflow_retries must be >= 0")
         if not 0 < drop_ratio < 1.0:
             raise ValueError("drop_ratio must be in (0, 1.0)")
         self.threshold = threshold
+        self.reserve_tokens = reserve_tokens
+        self.keep_recent_tokens = keep_recent_tokens
         self.overflow_retries = overflow_retries
         self.drop_ratio = drop_ratio
         self.compact_prompt = compact_prompt
@@ -78,9 +91,17 @@ class Compactor(BaseCompactor):
             return False
         if force:
             return True
-        return context_window_tokens(
-            [*context.messages, *pending]
-        ) >= self._token_limit(model)
+        if context_window_tokens([*context.messages, *pending]) < self._token_limit(
+            model
+        ):
+            return False
+        groups = _group_atomic_units(context.tail)
+        return (
+            self._select_cut_group(
+                context, groups, model=model, force=False, keep_recent=True
+            )
+            > 0
+        )
 
     async def compact(
         self,
@@ -89,11 +110,25 @@ class Compactor(BaseCompactor):
         model: BaseModelClient,
         base_request: ModelRequest,
         force: bool = False,
+        keep_recent: bool = True,
     ) -> CompactionRecord | None:
         if not context.tail:
             return None
 
-        work = list(context.messages)
+        groups = _group_atomic_units(context.tail)
+        cut_idx = self._select_cut_group(
+            context, groups, model=model, force=force, keep_recent=keep_recent
+        )
+        if cut_idx <= 0:
+            return None
+
+        archived = [item for grp in groups[:cut_idx] for item in grp]
+        kept = [item for grp in groups[cut_idx:] for item in grp]
+
+        work: list[Message] = (
+            [context.compaction.message] if context.compaction is not None else []
+        )
+        work.extend(item.message for item in archived)
         prompt_msg = UserMessage.from_content(self.compact_prompt)
         media_stripped = False
 
@@ -115,20 +150,132 @@ class Compactor(BaseCompactor):
                 work = trimmed
 
         compact_text = text_content(reply).strip()
-        if reply.tool_calls or not compact_text:
+        if reply.finish_reason == "length" or reply.tool_calls or not compact_text:
             raise ValueError(
-                "Compaction model returned empty text or unexpected tool_calls"
+                "Compaction model returned truncated, empty, or tool-calling output"
             )
+
+        stale_usage_ids = [
+            item.message.id
+            for item in kept
+            if isinstance(item.message, AssistantMessage)
+            and item.message.usage is not None
+        ]
+        meta = {PRE_COMPACT_USAGE_IDS_KEY: stale_usage_ids} if stale_usage_ids else None
         return CompactionRecord(
-            up_to_seq=context.tail[-1].seq,
-            message=UserMessage.synthetic(wrap_tag(COMPACT_TAG, compact_text)),
+            up_to_seq=archived[-1].seq,
+            message=UserMessage.synthetic(
+                wrap_tag(COMPACT_TAG, compact_text), meta=meta
+            ),
             usage=reply.usage,
         )
 
-    def _token_limit(self, model: BaseModelClient) -> int:
+    def _require_window(self, model: BaseModelClient) -> int:
         if model.context_window is None or model.context_window <= 0:
             raise ValueError("model.context_window must be set to use Compactor")
-        return max(1, int(model.context_window * self.threshold))
+        return model.context_window
+
+    def _token_limit(self, model: BaseModelClient) -> int:
+        window = self._require_window(model)
+        reserve = max(self.reserve_tokens, model.options.max_tokens or 0)
+        reserve_cap = (
+            max(int(window * _MIN_TRIGGER_WINDOW_FRACTION), window - reserve)
+            if reserve > 0
+            else window
+        )
+        return max(1, min(int(window * self.threshold), reserve_cap))
+
+    def _effective_keep_tokens(
+        self, model: BaseModelClient, *, keep_recent: bool
+    ) -> int:
+        if not keep_recent or self.keep_recent_tokens <= 0:
+            return 0
+        window = self._require_window(model)
+        return min(self.keep_recent_tokens, int(window * _MAX_KEEP_WINDOW_FRACTION))
+
+    def _select_cut_group(
+        self,
+        context: ModelContext,
+        groups: Sequence[tuple[StoredMessage, ...]],
+        *,
+        model: BaseModelClient,
+        force: bool,
+        keep_recent: bool,
+    ) -> int:
+        if not groups:
+            return 0
+        keep_budget = self._effective_keep_tokens(model, keep_recent=keep_recent)
+        if keep_budget <= 0:
+            return len(groups)
+
+        total_tokens = context_window_tokens(context.messages)
+        cut_idx = len(groups)
+        for idx in range(len(groups) - 1, -1, -1):
+            if _kept_suffix_tokens(context, groups, idx, total_tokens) <= keep_budget:
+                cut_idx = idx
+            else:
+                break
+
+        last_msg = context.tail[-1].message
+        mid_turn = not (
+            isinstance(last_msg, AssistantMessage) and not last_msg.tool_calls
+        )
+
+        if cut_idx == 0:
+            return len(groups) if force else 0
+
+        if mid_turn and cut_idx == len(groups):
+            if not force:
+                cut_idx = len(groups) - 1
+            elif len(groups) >= 2 and _kept_suffix_tokens(
+                context, groups, len(groups) - 1, total_tokens
+            ) <= int(self._require_window(model) * _MIN_TRIGGER_WINDOW_FRACTION):
+                cut_idx = len(groups) - 1
+
+        if not force and (cut_idx == 0 or not _has_assistant(groups[:cut_idx])):
+            return 0
+        return cut_idx
+
+
+def _group_atomic_units(
+    tail: Sequence[StoredMessage],
+) -> list[tuple[StoredMessage, ...]]:
+    groups: list[list[StoredMessage]] = []
+    for item in tail:
+        msg = item.message
+        attaches_to_prev = bool(groups) and (
+            isinstance(msg, ToolResultMessage)
+            or (isinstance(msg, AssistantMessage) and not msg.tool_calls)
+        )
+        if attaches_to_prev:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    return [tuple(grp) for grp in groups]
+
+
+def _has_assistant(groups: Sequence[tuple[StoredMessage, ...]]) -> bool:
+    return any(
+        isinstance(item.message, AssistantMessage) for grp in groups for item in grp
+    )
+
+
+def _kept_suffix_tokens(
+    context: ModelContext,
+    groups: Sequence[tuple[StoredMessage, ...]],
+    start_idx: int,
+    total_tokens: int,
+) -> int:
+    kept_msgs = [item.message for grp in groups[start_idx:] for item in grp]
+    est_kept = sum(estimate_tokens(message_size(msg)) for msg in kept_msgs)
+    if start_idx == 0:
+        return max(est_kept, total_tokens)
+    prefix_msgs: list[Message] = (
+        [context.compaction.message] if context.compaction is not None else []
+    )
+    prefix_msgs.extend(item.message for grp in groups[:start_idx] for item in grp)
+    prefix_tokens = context_window_tokens(prefix_msgs)
+    return max(est_kept, total_tokens - prefix_tokens)
 
 
 def _messages_have_media(messages: Sequence[Message]) -> bool:
@@ -169,7 +316,11 @@ def _split_into_rounds(messages: Sequence[Message]) -> list[list[Message]]:
     for msg in messages:
         starts_new = bool(cur) and (
             isinstance(msg, UserMessage)
-            or (isinstance(msg, AssistantMessage) and seen_assistant)
+            or (
+                isinstance(msg, AssistantMessage)
+                and bool(msg.tool_calls)
+                and seen_assistant
+            )
         )
         if starts_new:
             rounds.append(cur)

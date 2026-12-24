@@ -29,4 +29,5 @@ class BaseCompactor(ABC):
         model: BaseModelClient,
         base_request: ModelRequest,
         force: bool = False,
+        keep_recent: bool = True,
     ) -> CompactionRecord | None: ...

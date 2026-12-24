@@ -9,6 +9,7 @@ from chrysa.hooks.dispatch import (
     parse_wire_output,
 )
 from chrysa.hooks.inject import (
+    CTX_DIGEST_GEN_KEY,
     CTX_DIGEST_KEY,
     apply_hook_additions,
     build_hook_reminders,
@@ -24,6 +25,7 @@ from chrysa.hooks.schema import (
 )
 
 __all__ = [
+    "CTX_DIGEST_GEN_KEY",
     "CTX_DIGEST_KEY",
     "HOOK_PROTOCOL_VERSION",
     "TOOL_FILTERED_EVENTS",

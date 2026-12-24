@@ -29,6 +29,8 @@ class RunnerConfig:
     tool_max_bytes: int = 64_000
     round_max_bytes: int | None = 200_000
     batch_tool_approvals: bool = False
+    compact_failure_threshold: int = 3
+    compact_cooldown: float = 60.0
     continue_prompt: str = DEFAULT_CONTINUE_PROMPT
     tool_truncation_prompt: str = DEFAULT_TOOL_TRUNCATION_PROMPT
 
@@ -43,6 +45,10 @@ class RunnerConfig:
             raise ValueError("retry_max_delay must be >= 0")
         if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
             raise ValueError("max_tool_concurrency must be > 0 or None")
+        if self.compact_failure_threshold < 0:
+            raise ValueError("compact_failure_threshold must be >= 0")
+        if self.compact_cooldown < 0:
+            raise ValueError("compact_cooldown must be >= 0")
 
 
 @dataclass(frozen=True)

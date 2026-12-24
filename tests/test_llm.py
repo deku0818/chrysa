@@ -907,8 +907,44 @@ def test_messages_encode_skips_empty_interrupted_thinking_assistant() -> None:
         )
     )
     payload = anthropic_messages.encode("claude-sonnet-4-6", req, req.messages)
-    assert all(m["content"] for m in payload["messages"])
-    assert [m["role"] for m in payload["messages"]] == ["user", "user"]
+    assert payload["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "text", "text": "retry"},
+            ],
+        }
+    ]
+
+    compact_and_tail_req = ModelRequest(
+        messages=(
+            UserMessage.synthetic("<compact>\nsummary\n</compact>"),
+            UserMessage.from_content("kept question"),
+            AssistantMessage(tool_calls=(ToolCall(id="c1", name="ping"),)),
+            ToolResultMessage.from_content("c1", "ping", "pong"),
+            UserMessage.synthetic("<system-reminder>\nhook note\n</system-reminder>"),
+        ),
+        cache_control={"type": "ephemeral"},
+    )
+    merged_payload = anthropic_messages.encode(
+        "claude-sonnet-4-6", compact_and_tail_req, compact_and_tail_req.messages
+    )
+    assert [m["role"] for m in merged_payload["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert merged_payload["messages"][0]["content"] == [
+        {"type": "text", "text": "<compact>\nsummary\n</compact>"},
+        {"type": "text", "text": "kept question"},
+    ]
+    assert merged_payload["messages"][2]["content"][0]["type"] == "tool_result"
+    assert merged_payload["messages"][2]["content"][1] == {
+        "type": "text",
+        "text": "<system-reminder>\nhook note\n</system-reminder>",
+        "cache_control": {"type": "ephemeral"},
+    }
 
 
 async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:

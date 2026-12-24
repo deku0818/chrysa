@@ -24,6 +24,7 @@ IMAGE_TOKEN_ESTIMATE = 1600
 DOCUMENT_TOKEN_ESTIMATE = 3000
 IMAGE_SIZE_BYTES = IMAGE_TOKEN_ESTIMATE * BYTES_PER_TOKEN
 DOCUMENT_SIZE_BYTES = DOCUMENT_TOKEN_ESTIMATE * BYTES_PER_TOKEN
+PRE_COMPACT_USAGE_IDS_KEY = "pre_compact_usage_ids"
 
 
 def text_size(text: str) -> int:
@@ -72,12 +73,26 @@ def truncate_text_to_max_bytes(text: str, max_bytes: int) -> str:
 
 
 def context_window_tokens(messages: Sequence[Message]) -> int:
+    stale_ids = _pre_compact_usage_ids(messages)
     tail_bytes = 0
     for msg in reversed(messages):
-        if isinstance(msg, AssistantMessage) and msg.usage is not None:
+        if (
+            isinstance(msg, AssistantMessage)
+            and msg.usage is not None
+            and msg.id not in stale_ids
+        ):
             return msg.usage.window_tokens + estimate_tokens(tail_bytes)
         tail_bytes += message_size(msg)
     return estimate_tokens(tail_bytes)
+
+
+def _pre_compact_usage_ids(messages: Sequence[Message]) -> frozenset[str]:
+    if not messages:
+        return frozenset()
+    raw = messages[0].meta.get(PRE_COMPACT_USAGE_IDS_KEY)
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return frozenset()
+    return frozenset(item for item in raw if isinstance(item, str))
 
 
 def _json_size(value: object) -> int:

@@ -269,16 +269,31 @@ async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
     assert len(compacted_events) == 2
 
     req_after_first = model.requests[3].messages
-    assert len(req_after_first) == 1
+    assert len(req_after_first) == 3
     assert "Summary after step 2." in text_content(
         req_after_first[0], include_injected=True
     )
+    assert isinstance(req_after_first[1], AssistantMessage)
+    assert req_after_first[1].tool_calls[0].arguments == {"n": 2}
+    assert text_content(req_after_first[2]) == "step-2-ok"
+
+    second_compact_input = model.requests[5].messages
+    assert "Summary after step 2." in text_content(
+        second_compact_input[0], include_injected=True
+    )
+    assert any(
+        isinstance(m, AssistantMessage) and m.tool_calls[0].arguments == {"n": 3}
+        for m in second_compact_input
+    )
 
     req_after_second = model.requests[6].messages
-    assert len(req_after_second) == 1
+    assert len(req_after_second) == 3
     assert "Summary after step 4." in text_content(
         req_after_second[0], include_injected=True
     )
+    assert isinstance(req_after_second[1], AssistantMessage)
+    assert req_after_second[1].tool_calls[0].arguments == {"n": 4}
+    assert text_content(req_after_second[2]) == "step-4-ok"
 
 
 async def test_compaction_retries_transient_error() -> None:
@@ -682,3 +697,272 @@ async def test_store_session_lock_across_runners_pause_resume_and_compact() -> N
     )
     assert out1.assistant_message and out2.assistant_message
     assert len(await q_store.get_messages("q-sid")) == 4
+
+
+def test_compactor_dual_threshold_and_validation() -> None:
+    for bad in (
+        {"threshold": 0.0},
+        {"threshold": 1.1},
+        {"reserve_tokens": -1},
+        {"keep_recent_tokens": -1},
+        {"overflow_retries": -1},
+        {"drop_ratio": 0.0},
+        {"drop_ratio": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            Compactor(**bad)  # type: ignore[arg-type]
+
+    default_cmp = Compactor()
+    assert default_cmp._token_limit(FakeModelClient([], context_window=128_000)) == (
+        104_000
+    )
+    assert default_cmp._token_limit(FakeModelClient([], context_window=200_000)) == (
+        170_000
+    )
+    assert (
+        default_cmp._token_limit(
+            FakeModelClient([], context_window=200_000, max_tokens=40_000)
+        )
+        == 160_000
+    )
+    assert default_cmp._token_limit(FakeModelClient([], context_window=32_000)) == (
+        16_000
+    )
+
+    high_cmp = Compactor(threshold=0.98, reserve_tokens=24_000)
+    assert high_cmp._token_limit(FakeModelClient([], context_window=1_000_000)) == (
+        976_000
+    )
+
+    ratio_only = Compactor(threshold=0.8, reserve_tokens=0)
+    assert ratio_only._token_limit(FakeModelClient([], context_window=32_000)) == (
+        25_600
+    )
+
+
+async def test_tail_retention_atomic_alignment_ctx_digest_and_manual_modes() -> None:
+    store = InMemorySessionStore()
+    state = {"memory": "mem-v1"}
+    compact_hook_calls: list[tuple[int, dict[str, object]]] = []
+    hooks = HookRegistry()
+
+    @hooks.on("UserPromptSubmit", "Compact")
+    def _env(ctx: HookContext):
+        return HookAdditionalContext("ws: /app", tag="env", key="env")
+
+    @hooks.on("UserPromptSubmit", "Compact")
+    def _mem(ctx: HookContext):
+        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
+
+    @hooks.on("Compact")
+    def _files(ctx: HookContext):
+        compact_hook_calls.append((len(ctx.messages), dict(ctx.payload)))
+        touched = sorted(
+            {
+                str(tc.arguments["path"])
+                for msg in ctx.messages
+                if isinstance(msg, AssistantMessage)
+                for tc in msg.tool_calls
+                if tc.name == "edit_file" and tc.arguments.get("path")
+            }
+        )
+        return (
+            HookAdditionalContext("\n".join(touched), tag="modified-files")
+            if touched
+            else None
+        )
+
+    @tool
+    def edit_file(path: str) -> str:
+        return f"edited:{path}"
+
+    @tool
+    def run_pytest() -> str:
+        return "FAILED tests/test_api.py::test_timeout - line 42"
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_1", name="edit_file", arguments={"path": "nginx.conf"}
+                    ),
+                ),
+                usage=Usage(input_tokens=40_000, output_tokens=1_000),
+            ),
+            ScriptedTurn(
+                text="inspected and updated nginx.conf",
+                usage=Usage(input_tokens=80_000, output_tokens=1_000),
+            ),
+            ScriptedTurn(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_2", name="edit_file", arguments={"path": "gateway.py"}
+                    ),
+                    ToolCall(id="tc_3", name="run_pytest", arguments={}),
+                ),
+                usage=Usage(input_tokens=84_000, output_tokens=2_000),
+            ),
+            ScriptedTurn(
+                text="pytest reported 1 failure on line 42",
+                usage=Usage(input_tokens=98_000, output_tokens=1_000),
+            ),
+            ScriptedTurn(
+                text="Summary of turn 1 (nginx.conf).",
+                usage=Usage(input_tokens=81_000, output_tokens=1_500),
+            ),
+            ScriptedTurn(
+                text="Fixed mock alignment using kept pytest traceback",
+                usage=Usage(input_tokens=25_000, output_tokens=1_000),
+            ),
+            ScriptedTurn(
+                text="Follow-up reply without re-injecting mem-v3",
+                usage=Usage(input_tokens=27_000, output_tokens=1_000),
+            ),
+            ScriptedTurn(text="Manual keep_recent summary."),
+            ScriptedTurn(text="Manual full summary."),
+        ],
+        context_window=128_000,
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[edit_file, run_pytest],
+        hooks=hooks,
+        compactor=Compactor(
+            threshold=0.85, reserve_tokens=24_000, keep_recent_tokens=20_000
+        ),
+    )
+
+    await runner.run_to_completion("s-128k", "check 502 error")
+    state["memory"] = "mem-v2"
+    await runner.run_to_completion("s-128k", "patch gateway.py and run pytest")
+
+    state["memory"] = "mem-v3"
+    big_screenshot = ImageBlock(
+        source_type="base64", data="AQID", media_type="image/png"
+    )
+    r3 = await runner.run_to_completion(
+        "s-128k",
+        UserMessage.from_content(
+            [
+                TextBlock("check if line 42 is a mock issue" + ("!" * 15_000)),
+                big_screenshot,
+            ]
+        ),
+    )
+    assert r3.assistant_message is not None
+    assert "Fixed mock alignment" in text_content(r3.assistant_message)
+
+    assert len(compact_hook_calls) == 1
+    archived_len, payload = compact_hook_calls[0]
+    assert archived_len == 4
+    assert payload == {
+        "up_to_seq": 4,
+        "compacted_count": 4,
+        "kept_count": 5,
+        "force": False,
+    }
+
+    sent_after_compact = model.requests[5].messages
+    carrier = sent_after_compact[0]
+    carrier_wire = text_content(carrier, include_injected=True)
+    assert "<env>\nws: /app\n</env>" in carrier_wire
+    assert "<memory>\nmem-v3\n</memory>" in carrier_wire
+    assert "<modified-files>\nnginx.conf\n</modified-files>" in carrier_wire
+    assert "gateway.py" not in carrier_wire
+    assert "Summary of turn 1" in carrier_wire
+
+    assert text_content(sent_after_compact[1]) == "patch gateway.py and run pytest"
+    assert any("line 42" in text_content(m) for m in sent_after_compact[2:-1])
+
+    u3_sent = sent_after_compact[-1]
+    assert isinstance(u3_sent, UserMessage)
+    assert "<memory>" not in text_content(u3_sent, include_injected=True)
+    assert "<env>" not in text_content(u3_sent, include_injected=True)
+
+    await runner.run_to_completion("s-128k", "one more question")
+    u4_sent = model.requests[6].messages[-1]
+    assert "<memory>" not in text_content(u4_sent, include_injected=True)
+    assert u4_sent.meta["ctx_digest"] == carrier.meta["ctx_digest"]
+
+    kept_ev = await runner.compact("s-128k", keep_recent=True)
+    assert kept_ev is not None
+    ctx_after_kept = await store.get_model_context("s-128k")
+    assert len(ctx_after_kept.tail) > 0
+    assert isinstance(ctx_after_kept.tail[0].message, UserMessage)
+
+    full_ev = await runner.compact("s-128k")
+    assert full_ev is not None
+    ctx_after_full = await store.get_model_context("s-128k")
+    assert ctx_after_full.tail == ()
+
+    await store.rewind("s-128k", up_to_seq=3)
+    ctx_rewound = await store.get_model_context("s-128k")
+    assert ctx_rewound.compaction is None
+    assert [s.seq for s in ctx_rewound.tail] == [1, 2, 3]
+
+
+async def test_truncated_summary_rejection_in_turn_backoff_and_cooldown() -> None:
+    store = InMemorySessionStore()
+
+    @tool
+    def tick(n: int) -> str:
+        return f"tick-{n}"
+
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=60, output_tokens=5)),
+            ScriptedTurn(text="cut summary", finish_reason="length"),
+            ScriptedTurn(
+                tool_calls=(ToolCall(id="t1", name="tick", arguments={"n": 1}),),
+                usage=Usage(input_tokens=70, output_tokens=5),
+            ),
+            ScriptedTurn(
+                text="turn2 done", usage=Usage(input_tokens=75, output_tokens=5)
+            ),
+            ScriptedTurn(text="cut summary again", finish_reason="length"),
+            ScriptedTurn(
+                text="turn3 done", usage=Usage(input_tokens=80, output_tokens=5)
+            ),
+            ScriptedTurn(text="turn4 skipped compact due to cooldown"),
+            ScriptedTurn(text="Manual compact clears cooldown."),
+            ScriptedTurn(text="turn5 after manual compact"),
+        ],
+        context_window=100,
+    )
+    base_runner = AgentRunner(
+        model=model,
+        store=store,
+        tools=[tick],
+        compactor=Compactor(threshold=0.5),
+        config=RunnerConfig(compact_failure_threshold=2, compact_cooldown=60.0),
+    )
+
+    await base_runner.run_to_completion("s-cool", "u1")
+
+    r2 = await base_runner.run_to_completion("s-cool", "u2")
+    assert text_content(r2.assistant_message) == "turn2 done"
+    r2_compact_starts = [e for e in r2.events if isinstance(e, CompactStartEvent)]
+    r2_compact_ends = [e for e in r2.events if isinstance(e, CompactEndEvent)]
+    assert len(r2_compact_starts) == 1
+    assert len(r2_compact_ends) == 1 and r2_compact_ends[0].ok is False
+    assert (await store.get_latest_compaction("s-cool")) is None
+
+    derived_runner = base_runner.override(system_prompt="DERIVED")
+    other_store_runner = base_runner.override(store=InMemorySessionStore())
+    assert derived_runner._compact_cooldowns is base_runner._compact_cooldowns
+    assert other_store_runner._compact_cooldowns is not base_runner._compact_cooldowns
+
+    r3 = await derived_runner.run_to_completion("s-cool", "u3")
+    assert text_content(r3.assistant_message) == "turn3 done"
+    assert any(isinstance(e, CompactEndEvent) and not e.ok for e in r3.events)
+
+    r4 = await derived_runner.run_to_completion("s-cool", "u4")
+    assert text_content(r4.assistant_message) == "turn4 skipped compact due to cooldown"
+    assert not any(isinstance(e, CompactStartEvent) for e in r4.events)
+
+    manual = await derived_runner.compact("s-cool")
+    assert manual is not None
+    r5 = await derived_runner.run_to_completion("s-cool", "u5")
+    assert text_content(r5.assistant_message) == "turn5 after manual compact"

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -124,6 +125,7 @@ class AgentRunner:
         self.overflow_sink = overflow_sink
         self.observer: RunObserver = _normalize_observer(observer)
         self.config: RunnerConfig = config or RunnerConfig()
+        self._compact_cooldowns = _CompactCooldownTracker()
 
     def override(
         self,
@@ -141,11 +143,12 @@ class AgentRunner:
         config: RunnerConfig | Unset = UNSET,
     ) -> AgentRunner:
         """Derive a lightweight runner view with only the specified fields replaced."""
-        return AgentRunner(
+        resolved_store = resolve_unset(store, self.store)
+        derived = AgentRunner(
             resolve_unset(model, self.model),
             system_prompt=resolve_unset(system_prompt, self.system_prompt),
             tools=resolve_unset(tools, self.tools),
-            store=resolve_unset(store, self.store),
+            store=resolved_store,
             compactor=resolve_unset(compactor, self.compactor),
             hooks=resolve_unset(hooks, self.hooks),
             authorizer=resolve_unset(authorizer, self.authorizer),
@@ -154,6 +157,9 @@ class AgentRunner:
             observer=resolve_unset(observer, self.observer),
             config=resolve_unset(config, self.config),
         )
+        if resolved_store is self.store:
+            derived._compact_cooldowns = self._compact_cooldowns
+        return derived
 
     async def run(
         self,
@@ -222,7 +228,11 @@ class AgentRunner:
         )
 
     async def compact(
-        self, session_id: str, *, context: RunContext | None = None
+        self,
+        session_id: str,
+        *,
+        keep_recent: bool = False,
+        context: RunContext | None = None,
     ) -> CompactedEvent | None:
         """Offline manual compaction entry point (bypasses token threshold)."""
         ctx = context or RunContext()
@@ -231,7 +241,7 @@ class AgentRunner:
             workspace = await _sync_workspace(self.store, session, ctx)
             turn = _SessionTurn(self, session_id, workspace, ctx)
             compacted: CompactedEvent | None = None
-            async for ev in turn.compact(force=True):
+            async for ev in turn.compact(force=True, keep_recent=keep_recent):
                 if isinstance(ev, CompactedEvent):
                     compacted = ev
             return compacted
@@ -248,6 +258,45 @@ class _LoopState:
     stop_hook_active: bool = False
 
 
+_MAX_COOLDOWN_ENTRIES = 1024
+
+
+@dataclass
+class _CooldownEntry:
+    failures: int = 0
+    until: float = 0.0
+
+
+class _CompactCooldownTracker:
+    def __init__(self) -> None:
+        self._entries: dict[str, _CooldownEntry] = {}
+
+    def is_cooling_down(self, session_id: str, cfg: RunnerConfig) -> bool:
+        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
+            return False
+        entry = self._entries.get(session_id)
+        if entry is None or entry.until <= 0.0:
+            return False
+        if time.monotonic() < entry.until:
+            return True
+        self._entries.pop(session_id, None)
+        return False
+
+    def record_failure(self, session_id: str, cfg: RunnerConfig) -> None:
+        if cfg.compact_failure_threshold <= 0 or cfg.compact_cooldown <= 0:
+            return
+        entry = self._entries.pop(session_id, None) or _CooldownEntry()
+        entry.failures += 1
+        if entry.failures >= cfg.compact_failure_threshold:
+            entry.until = time.monotonic() + cfg.compact_cooldown
+        self._entries[session_id] = entry
+        if len(self._entries) > _MAX_COOLDOWN_ENTRIES:
+            self._entries.pop(next(iter(self._entries)))
+
+    def record_success(self, session_id: str) -> None:
+        self._entries.pop(session_id, None)
+
+
 @dataclass
 class _SessionTurn:
     """Per-invocation session turn execution bound under ``store.acquire_session``."""
@@ -258,6 +307,7 @@ class _SessionTurn:
     ctx: RunContext
     total_usage: Usage | None = None
     halted: bool = False
+    compact_halted: bool = False
 
     async def run(
         self, user_input: str | UserMessage | Sequence[UserMessage] | None
@@ -486,10 +536,20 @@ class _SessionTurn:
         yield await self.emit(self.turn_end(state.last_assistant))
 
     async def compact(
-        self, *, force: bool, pending: Sequence[Message] = ()
+        self,
+        *,
+        force: bool,
+        keep_recent: bool = True,
+        pending: Sequence[Message] = (),
     ) -> AsyncIterator[RuntimeEvent]:
         compactor = self.runner.compactor
         if compactor is None:
+            return
+        cooldowns = self.runner._compact_cooldowns
+        cfg = self.runner.config
+        if not force and (
+            self.compact_halted or cooldowns.is_cooling_down(self.session_id, cfg)
+        ):
             return
         model_context = await self.runner.store.get_model_context(self.session_id)
         if not model_context.tail or not compactor.should_compact(
@@ -500,20 +560,48 @@ class _SessionTurn:
         yield await self.emit(
             CompactStartEvent(session_id=self.session_id, force=force)
         )
-        ok, record = await self._run_compactor(model_context, force=force)
+        ok, record = await self._run_compactor(
+            model_context, force=force, keep_recent=keep_recent
+        )
         if not ok:
+            if not force:
+                self.compact_halted = True
+                cooldowns.record_failure(self.session_id, cfg)
             yield await self.emit(CompactEndEvent(session_id=self.session_id, ok=False))
             return
 
         if record is not None:
-            compact_results = await self.runner.hooks.dispatch_collect(
-                self.hook_ctx("Compact")
+            self.compact_halted = False
+            cooldowns.record_success(self.session_id)
+            archived = tuple(
+                item.message
+                for item in model_context.tail
+                if item.seq <= record.up_to_seq
             )
-            if compact_results:
-                record = replace(
-                    record,
-                    message=apply_hook_additions(record.message, compact_results, ()),
+            kept_count = sum(
+                1 for item in model_context.tail if item.seq > record.up_to_seq
+            )
+            compact_results = await self.runner.hooks.dispatch_collect(
+                self.hook_ctx(
+                    "Compact",
+                    archived,
+                    {
+                        "up_to_seq": record.up_to_seq,
+                        "compacted_count": len(archived),
+                        "kept_count": kept_count,
+                        "force": force,
+                    },
                 )
+            )
+            record = replace(
+                record,
+                message=apply_hook_additions(
+                    record.message,
+                    compact_results,
+                    model_context.messages,
+                    reset_digest=True,
+                ),
+            )
             await self.runner.store.save_compaction(self.session_id, record)
             yield await self.emit(
                 CompactedEvent(
@@ -831,7 +919,7 @@ class _SessionTurn:
         )
 
     async def _run_compactor(
-        self, model_context: ModelContext, *, force: bool
+        self, model_context: ModelContext, *, force: bool, keep_recent: bool = True
     ) -> tuple[bool, CompactionRecord | None]:
         assert self.runner.compactor is not None
         base_request = self.build_request((), await self.runner.tools.get_tools())
@@ -843,6 +931,7 @@ class _SessionTurn:
                     model=self.runner.model,
                     base_request=base_request,
                     force=force,
+                    keep_recent=keep_recent,
                 )
             except Exception as exc:
                 await self.runner.observer.on_error(self.session_id, exc)

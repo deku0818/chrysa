@@ -88,21 +88,25 @@ def _encode_messages(
 ) -> WireMessages:
     wire: WireMessages = []
     for msg in messages:
-        if isinstance(msg, UserMessage):
-            parts = [
+        if isinstance(msg, AssistantMessage):
+            if parts := _encode_assistant(msg):
+                wire.append({"role": "assistant", "content": parts})
+            continue
+        parts = (
+            [
                 _encode_block(b)
                 for b in msg.wire_content
                 if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
             ]
-            if parts:
-                wire.append({"role": "user", "content": parts})
-        elif isinstance(msg, AssistantMessage):
-            if parts := _encode_assistant(msg):
-                wire.append({"role": "assistant", "content": parts})
-        elif wire and _is_tool_result_turn(wire[-1]):
-            wire[-1]["content"].append(_encode_tool_result(msg))
+            if isinstance(msg, UserMessage)
+            else [_encode_tool_result(msg)]
+        )
+        if not parts:
+            continue
+        if wire and wire[-1]["role"] == "user":
+            wire[-1]["content"].extend(parts)
         else:
-            wire.append({"role": "user", "content": [_encode_tool_result(msg)]})
+            wire.append({"role": "user", "content": parts})
     apply_tail_cache_control(wire, request.cache_control)
     return wire
 
@@ -158,16 +162,6 @@ def _encode_tool_result(msg: ToolResultMessage) -> dict[str, Any]:
         "content": content,
         "is_error": msg.is_error,
     }
-
-
-def _is_tool_result_turn(entry: dict[str, Any]) -> bool:
-    content = entry["content"]
-    return (
-        entry["role"] == "user"
-        and isinstance(content, list)
-        and bool(content)
-        and content[0].get("type") == "tool_result"
-    )
 
 
 def _encode_tool(spec: ToolSpec) -> dict[str, Any]:
