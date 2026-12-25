@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import httpx
@@ -12,8 +14,8 @@ import httpx
 from chrysa.hooks.schema import (
     TOOL_FILTERED_EVENTS,
     HookAddition,
-    HookBlock,
     HookContext,
+    HookDeny,
     HookEvent,
     HookResult,
 )
@@ -22,13 +24,13 @@ from chrysa.types.xml import REMINDER_TAG
 
 HOOK_PROTOCOL_VERSION = 1
 
-HookFn: TypeAlias = Callable[[HookContext], Awaitable[HookResult] | HookResult]
-HookFnT = TypeVar("HookFnT", bound=HookFn)
+HookHandler: TypeAlias = Callable[[HookContext], Awaitable[HookResult] | HookResult]
+HookHandlerT = TypeVar("HookHandlerT", bound=HookHandler)
 
 
 @runtime_checkable
 class HookExecutor(Protocol):
-    async def execute(self, ctx: HookContext) -> HookResult: ...
+    async def execute(self, context: HookContext, /) -> HookResult: ...
 
 
 class HookRegistry:
@@ -38,7 +40,7 @@ class HookRegistry:
     def register(
         self,
         event: HookEvent | Sequence[HookEvent],
-        executor: HookExecutor | HookFn,
+        executor: HookExecutor | HookHandler,
         *,
         matcher: str | None = None,
     ) -> None:
@@ -59,29 +61,29 @@ class HookRegistry:
         self,
         *events: HookEvent,
         matcher: str | None = None,
-    ) -> Callable[[HookFnT], HookFnT]:
+    ) -> Callable[[HookHandlerT], HookHandlerT]:
         if not events:
             raise ValueError("At least one HookEvent is required")
 
-        def decorator(fn: HookFnT) -> HookFnT:
-            self.register(events, fn, matcher=matcher)
-            return fn
+        def decorator(handler: HookHandlerT) -> HookHandlerT:
+            self.register(events, handler, matcher=matcher)
+            return handler
 
         return decorator
 
-    async def dispatch_collect(self, ctx: HookContext) -> list[HookResult]:
+    async def dispatch_collect(self, context: HookContext) -> list[HookResult]:
         results: list[HookResult] = []
-        for executor in self._matching(ctx):
-            res = await executor.execute(ctx)
+        for executor in self._matching(context):
+            res = await executor.execute(context)
             if res is not None:
                 results.append(res)
-                if isinstance(res, HookBlock):
+                if isinstance(res, HookDeny):
                     break
         return results
 
-    async def dispatch_first(self, ctx: HookContext) -> HookResult:
-        for executor in self._matching(ctx):
-            res = await executor.execute(ctx)
+    async def dispatch_first(self, context: HookContext) -> HookResult:
+        for executor in self._matching(context):
+            res = await executor.execute(context)
             if res is not None:
                 return res
         return None
@@ -91,32 +93,45 @@ class HookRegistry:
 
 
 class CallableHook:
-    def __init__(self, fn: HookFn) -> None:
-        self._fn = fn
+    def __init__(self, handler: HookHandler) -> None:
+        self._handler = handler
 
-    async def execute(self, ctx: HookContext) -> HookResult:
-        res = self._fn(ctx)
+    async def execute(self, context: HookContext) -> HookResult:
+        res = self._handler(context)
         return await res if isinstance(res, Awaitable) else res
 
 
-class ShellHook:
-    def __init__(
-        self,
-        command: str | list[str],
-        *,
-        timeout: float = 15.0,
-        cwd: str | None = None,
-    ) -> None:
-        if timeout <= 0:
-            raise ValueError("Hook timeout must be > 0")
-        self.command = command
-        self.timeout = timeout
-        self.cwd = cwd
+class BaseWireHook(ABC):
+    """Abstract base class for out-of-process JSON wire-protocol hooks."""
 
-    async def execute(self, ctx: HookContext) -> HookResult:
-        payload_bytes = json.dumps(_build_wire_input(ctx), ensure_ascii=False).encode(
-            "utf-8"
-        )
+    def build_input(self, context: HookContext) -> dict[str, Any]:
+        return build_wire_input(context)
+
+    def parse_output(self, raw: dict[str, Any]) -> HookResult:
+        return parse_wire_output(raw)
+
+    @abstractmethod
+    async def send(self, payload: dict[str, Any]) -> Any: ...
+
+    async def execute(self, context: HookContext) -> HookResult:
+        data = await self.send(self.build_input(context))
+        return self.parse_output(data) if isinstance(data, dict) else None
+
+
+@dataclass(frozen=True)
+class ShellHook(BaseWireHook):
+    command: str | Sequence[str]
+    timeout: float = field(default=15.0, kw_only=True)
+    cwd: str | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.timeout <= 0:
+            raise ValueError("Hook timeout must be > 0")
+        if not isinstance(self.command, str):
+            object.__setattr__(self, "command", tuple(self.command))
+
+    async def send(self, payload: dict[str, Any]) -> Any:
+        payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         proc = await self._spawn()
         try:
             stdout, _ = await asyncio.wait_for(
@@ -129,50 +144,61 @@ class ShellHook:
         if proc.returncode != 0 or not stdout.strip():
             return None
         try:
-            data = json.loads(stdout.decode("utf-8"))
+            return json.loads(stdout.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
-        return parse_wire_output(data) if isinstance(data, dict) else None
 
     async def _spawn(self) -> asyncio.subprocess.Process:
-        kwargs: dict[str, Any] = {
+        pipes = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
-            **({"cwd": self.cwd} if self.cwd is not None else {}),
+            "cwd": self.cwd,
         }
         if isinstance(self.command, str):
-            return await asyncio.create_subprocess_shell(self.command, **kwargs)
-        return await asyncio.create_subprocess_exec(*self.command, **kwargs)
+            return await asyncio.create_subprocess_shell(self.command, **pipes)
+        return await asyncio.create_subprocess_exec(*self.command, **pipes)
 
 
-class HttpHook:
-    def __init__(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str] | None = None,
-        timeout: float = 15.0,
-    ) -> None:
-        if timeout <= 0:
+@dataclass(frozen=True)
+class HttpHook(BaseWireHook):
+    url: str
+    headers: Mapping[str, str] | None = field(default=None, kw_only=True)
+    timeout: float = field(default=15.0, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.timeout <= 0:
             raise ValueError("Hook timeout must be > 0")
-        self.url = url
-        self.headers = dict(headers or {})
-        self.timeout = timeout
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers or {})))
 
-    async def execute(self, ctx: HookContext) -> HookResult:
+    async def send(self, payload: dict[str, Any]) -> Any:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(
-                self.url, json=_build_wire_input(ctx), headers=self.headers
+                self.url,
+                json=payload,
+                headers=dict(self.headers),  # type: ignore[arg-type]
             )
             resp.raise_for_status()
-            data = resp.json()
-            return parse_wire_output(data) if isinstance(data, dict) else None
+            return resp.json()
+
+
+def build_wire_input(context: HookContext) -> dict[str, Any]:
+    return {
+        "version": HOOK_PROTOCOL_VERSION,
+        "event": context.event,
+        "session_id": context.session_id,
+        "workspace": context.workspace,
+        "payload": context.payload,
+        "messages_tail": [
+            {"role": m.role, "id": m.id, "text": text_content(m)}
+            for m in context.messages[-10:]
+        ],
+    }
 
 
 def parse_wire_output(raw: dict[str, Any]) -> HookResult:
     if raw.get("decision") in ("deny", "block"):
-        return HookBlock(reason=str(raw.get("stopReason") or raw.get("reason") or ""))
+        return HookDeny(reason=str(raw.get("stopReason") or raw.get("reason") or ""))
     if isinstance(text := raw.get("additionalContext"), str) and text:
         raw_tag = raw.get("tag", REMINDER_TAG)
         tag = raw_tag if raw_tag is None or isinstance(raw_tag, str) else REMINDER_TAG
@@ -195,17 +221,3 @@ def _matches(entry: _RegisteredHook, ctx: HookContext) -> bool:
         *(tc["name"] for tc in ctx.payload.get("tool_calls", ())),
     )
     return any(entry.pattern.search(name) for name in names)
-
-
-def _build_wire_input(ctx: HookContext) -> dict[str, Any]:
-    return {
-        "version": HOOK_PROTOCOL_VERSION,
-        "event": ctx.event,
-        "session_id": ctx.session_id,
-        "workspace": ctx.workspace,
-        "payload": ctx.payload,
-        "messages_tail": [
-            {"role": m.role, "id": m.id, "text": text_content(m)}
-            for m in ctx.messages[-10:]
-        ],
-    }

@@ -128,10 +128,6 @@ class UserMessage:
     meta: dict[str, Any] = field(default_factory=dict)
     role: Literal["user"] = "user"
 
-    @property
-    def wire_content(self) -> tuple[ContentBlock, ...]:
-        return (*self.injected, *self.content)
-
     @classmethod
     def from_content(
         cls,
@@ -154,6 +150,10 @@ class UserMessage:
             injected=_normalize_blocks(text),
             meta={**(meta or {}), SYNTHETIC_META_KEY: True},
         )
+
+    @property
+    def wire_content(self) -> tuple[ContentBlock, ...]:
+        return (*self.injected, *self.content)
 
 
 @dataclass(frozen=True)

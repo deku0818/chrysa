@@ -34,7 +34,7 @@ class HookContext:
 
 
 @dataclass(frozen=True)
-class HookBlock:
+class HookDeny:
     reason: str = ""
 
 
@@ -49,4 +49,4 @@ class HookAddition:
         return render_tagged(self.tag, self.text)
 
 
-HookResult: TypeAlias = HookBlock | HookAddition | None
+HookResult: TypeAlias = HookDeny | HookAddition | None

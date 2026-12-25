@@ -30,7 +30,7 @@ def test_truncate_utf8_respects_multibyte_boundaries() -> None:
     with pytest.raises(ValueError):
         PendingInteraction(
             request=InteractionRequest(kind="ask"),
-            stage="authorize",
+            stage="approval",
             tool_call_ids=(),
         )
 

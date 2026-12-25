@@ -178,7 +178,7 @@ def convert_mcp_tool(
         description=str(getattr(mcp_tool, "description", "") or ""),
         parameters=dict(schema),
         handler=_handler,
-        validate_args=False,
+        validate_arguments=False,
     )
 
 

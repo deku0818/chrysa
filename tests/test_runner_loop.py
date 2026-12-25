@@ -18,8 +18,8 @@ from chrysa import (
     DurableInteractionChannel,
     ErrorEvent,
     HookAddition,
-    HookBlock,
     HookContext,
+    HookDeny,
     HookRegistry,
     Inbox,
     InteractionRequest,
@@ -342,7 +342,7 @@ async def test_stop_hook_active_flag_and_run_none_continuation() -> None:
     def _stop(ctx: HookContext):
         seen_flags.append(bool(ctx.payload.get("stop_hook_active")))
         if not ctx.payload.get("stop_hook_active"):
-            return HookBlock(reason="keep going once")
+            return HookDeny(reason="keep going once")
         return None
 
     hooks.register("Stop", CallableHook(_stop))
@@ -533,7 +533,7 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
     p_chan = DurableInteractionChannel(p_store)
 
     class _AskAll:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+        async def check(self, call: ToolCall, ctx: ToolContext):
             return Ask(InteractionRequest(kind="tool_approval"))
 
     p_runner = AgentRunner(
@@ -547,7 +547,7 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
         ),
         store=p_store,
         tools=[noop],
-        authorizer=_AskAll(),
+        tool_policy=_AskAll(),
         interaction=p_chan,
     )
     paused = await p_runner.run_to_completion("t-p-u", "run")
@@ -656,7 +656,7 @@ async def test_inbox_queued_batch_chaining_hooks_and_usage() -> None:
         nonlocal stop_calls
         stop_calls += 1
         if stop_calls == 1:
-            return HookBlock(reason="Verify before finishing turn 1.")
+            return HookDeny(reason="Verify before finishing turn 1.")
         if stop_calls == 2:
             inbox.promote(q_ids["q4"])
         return None
@@ -743,7 +743,7 @@ async def test_inbox_queue_preserved_on_pause_stop_drain_and_error() -> None:
         return "gated-ok"
 
     class _AskGated:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.name == "gated":
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
@@ -770,7 +770,7 @@ async def test_inbox_queue_preserved_on_pause_stop_drain_and_error() -> None:
         ),
         store=store,
         tools=[gated],
-        authorizer=_AskGated(),
+        tool_policy=_AskGated(),
         interaction="durable",
     )
     ctx = RunContext(inbox=inbox)
@@ -988,6 +988,6 @@ async def test_runner_workspace_precedence_and_offloader_override(
     ]
 
     block_hooks = HookRegistry()
-    block_hooks.register("UserPromptSubmit", lambda ctx: HookBlock("blocked"))
+    block_hooks.register("UserPromptSubmit", lambda ctx: HookDeny("blocked"))
     await base.override(hooks=block_hooks).run_to_completion("s-never", "blocked")
     assert await store.get_session("s-never") is None

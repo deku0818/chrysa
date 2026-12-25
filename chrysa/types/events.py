@@ -11,6 +11,13 @@ from chrysa.types.messages import (
     UserMessage,
 )
 
+RollbackReason: TypeAlias = Literal[
+    "tool_call_truncated",
+    "malformed_tool_call",
+    "transient_error",
+    "rate_limit",
+]
+
 
 @dataclass(frozen=True)
 class TurnStartEvent:
@@ -102,14 +109,6 @@ class InteractionResolvedEvent:
 class InterjectionEvent:
     session_id: str
     messages: tuple[UserMessage, ...]
-
-
-RollbackReason: TypeAlias = Literal[
-    "tool_call_truncated",
-    "malformed_tool_call",
-    "transient_error",
-    "rate_limit",
-]
 
 
 @dataclass(frozen=True)

@@ -8,15 +8,15 @@ from typing import Any
 from chrysa.hooks.schema import HookAddition, HookResult
 from chrysa.types.messages import Message, TextBlock, UserMessage
 
-CTX_DIGEST_KEY = "ctx_digest"
-CTX_DIGEST_GEN_KEY = "ctx_digest_gen"
+CONTEXT_DIGEST_KEY = "context_digest"
+CONTEXT_DIGEST_GEN_KEY = "context_digest_gen"
 
 
-def latest_ctx_digest(messages: Sequence[Message]) -> dict[str, str]:
+def latest_context_digest(messages: Sequence[Message]) -> dict[str, str]:
     best_rank = (-1, -1)
     best_digest: dict[str, str] = {}
     for idx, msg in enumerate(messages):
-        if isinstance(digest := msg.meta.get(CTX_DIGEST_KEY), dict):
+        if isinstance(digest := msg.meta.get(CONTEXT_DIGEST_KEY), dict):
             rank = (_msg_digest_gen(msg), idx)
             if rank >= best_rank:
                 best_rank, best_digest = rank, digest
@@ -32,7 +32,7 @@ def apply_hook_additions(
 ) -> UserMessage:
     """Prepend rendered HookAddition blocks onto a UserMessage with optional
     ``key``-based incremental SHA-256 deduplication."""
-    prior_digest = latest_ctx_digest(history)
+    prior_digest = latest_context_digest(history)
     base_digest = {} if reset_digest else prior_digest
     items, new_digest = _collect_additions(results, base_digest)
     write_digest = bool(new_digest) or (reset_digest and bool(prior_digest))
@@ -42,8 +42,8 @@ def apply_hook_additions(
     for _, item_meta in items:
         meta.update(item_meta)
     if write_digest:
-        meta[CTX_DIGEST_KEY] = new_digest
-        meta[CTX_DIGEST_GEN_KEY] = _latest_digest_gen(history) + 1
+        meta[CONTEXT_DIGEST_KEY] = new_digest
+        meta[CONTEXT_DIGEST_GEN_KEY] = _latest_digest_gen(history) + 1
     blocks = tuple(TextBlock(text) for text, _ in items)
     return replace(message, injected=(*blocks, *message.injected), meta=meta)
 
@@ -54,7 +54,7 @@ def build_hook_reminders(
 ) -> list[UserMessage]:
     """Convert HookAddition items from PostToolUse / Stop into synthetic
     UserMessages, honoring ``key`` deduplication when present."""
-    prior_digest = latest_ctx_digest(history)
+    prior_digest = latest_context_digest(history)
     items, new_digest = _collect_additions(results, prior_digest)
     if not items:
         return []
@@ -65,15 +65,15 @@ def build_hook_reminders(
             last,
             meta={
                 **last.meta,
-                CTX_DIGEST_KEY: new_digest,
-                CTX_DIGEST_GEN_KEY: _latest_digest_gen(history) + 1,
+                CONTEXT_DIGEST_KEY: new_digest,
+                CONTEXT_DIGEST_GEN_KEY: _latest_digest_gen(history) + 1,
             },
         )
     return messages
 
 
 def _msg_digest_gen(msg: Message) -> int:
-    raw = msg.meta.get(CTX_DIGEST_GEN_KEY)
+    raw = msg.meta.get(CONTEXT_DIGEST_GEN_KEY)
     return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
 
 

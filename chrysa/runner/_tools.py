@@ -6,8 +6,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
-from chrysa.hooks.schema import HookBlock
-from chrysa.interaction.base import Allow, Ask, Deny, InteractionChannel
+from chrysa.hooks.schema import HookDeny
+from chrysa.interaction.policy import Allow, Ask, Deny, build_approval_request
 from chrysa.tools.base import InteractionRequester, Tool, ToolContext, ToolResult
 from chrysa.types import (
     APPROVE_DECISIONS,
@@ -58,14 +58,14 @@ class ToolBatchExecution:
         self,
         calls: Sequence[ToolCall],
         *,
-        authorized: bool = False,
+        approved: bool = False,
         pre_outcomes: Mapping[str, ToolOutcome] | None = None,
     ) -> list[CallOutcome]:
         resolved = pre_outcomes or {}
         runner = self.turn.runner
         try:
             if (
-                not authorized
+                not approved
                 and not resolved
                 and runner.config.batch_tool_approvals
                 and runner.interaction is not None
@@ -74,9 +74,7 @@ class ToolBatchExecution:
             return list(
                 await asyncio.gather(
                     *(
-                        self._run_single(
-                            call, authorized=authorized, pre_outcomes=resolved
-                        )
+                        self._run_single(call, approved=approved, pre_outcomes=resolved)
                         for call in calls
                     )
                 )
@@ -88,17 +86,17 @@ class ToolBatchExecution:
         self,
         call: ToolCall,
         *,
-        authorized: bool,
+        approved: bool,
         pre_outcomes: Mapping[str, ToolOutcome],
     ) -> CallOutcome:
         if (pre := pre_outcomes.get(call.id)) is not None:
             return pre
-        if not authorized:
+        if not approved:
             match await self._evaluate_gate(call):
                 case ToolOutcome() as denied:
                     return denied
-                case _ApprovalPrompt() as prompt:
-                    return await self._approve_and_invoke(call, prompt)
+                case InteractionRequest() as req:
+                    return await self._approve_and_invoke(call, req)
         return await self._invoke_call(call)
 
     async def _run_batched(self, calls: Sequence[ToolCall]) -> list[CallOutcome]:
@@ -118,9 +116,9 @@ class ToolBatchExecution:
                     tasks.append(indexed(idx, self._invoke_call(call)))
                 case ToolOutcome():
                     outcomes[idx] = gate
-                case _ApprovalPrompt(request=req) if req.kind == "tool_approval":
+                case InteractionRequest(kind="tool_approval"):
                     approval_batch.append((idx, call, gate))
-                case _ApprovalPrompt():
+                case InteractionRequest():
                     tasks.append(indexed(idx, self._approve_and_invoke(call, gate)))
 
         if approval_batch:
@@ -132,14 +130,12 @@ class ToolBatchExecution:
     async def _run_approval_batch(
         self, approval_batch: Sequence[_IndexedApproval]
     ) -> dict[int, CallOutcome]:
-        _, _, first_prompt = approval_batch[0]
         reply = await self._request_interaction(
-            first_prompt.channel,
             PendingInteraction(
                 request=_merge_approval_request(approval_batch),
-                stage="authorize",
+                stage="approval",
                 tool_call_ids=tuple(call.id for _, call, _ in approval_batch),
-            ),
+            )
         )
         if isinstance(reply, PauseSignal):
             return {idx: reply for idx, _, _ in approval_batch}
@@ -163,7 +159,7 @@ class ToolBatchExecution:
 
     async def _evaluate_gate(
         self, call: ToolCall
-    ) -> ToolOutcome | _ApprovalPrompt | None:
+    ) -> ToolOutcome | InteractionRequest | None:
         runner = self.turn.runner
         hook_result = await runner.hooks.dispatch_first(
             self.turn.hook_ctx(
@@ -176,14 +172,14 @@ class ToolBatchExecution:
                 },
             )
         )
-        if isinstance(hook_result, HookBlock):
+        if isinstance(hook_result, HookDeny):
             return ToolOutcome(
                 ToolResult.error(
                     hook_result.reason or f"Tool '{call.name}' blocked by hook."
                 )
             )
 
-        decision = await runner.authorizer.authorize(call, self._build_tool_ctx(call))
+        decision = await runner.tool_policy.check(call, self._build_tool_ctx(call))
         match decision:
             case Allow():
                 return None
@@ -198,20 +194,19 @@ class ToolBatchExecution:
                             "Tool requires approval but no InteractionChannel is configured."
                         )
                     )
-                return _ApprovalPrompt(runner.interaction, decision.request)
+                return decision.request
             case _:
                 assert_never(decision)
 
     async def _approve_and_invoke(
-        self, call: ToolCall, prompt: _ApprovalPrompt
+        self, call: ToolCall, request: InteractionRequest
     ) -> CallOutcome:
         reply = await self._request_interaction(
-            prompt.channel,
             PendingInteraction(
-                request=prompt.request,
-                stage="authorize",
+                request=request,
+                stage="approval",
                 tool_call_ids=(call.id,),
-            ),
+            )
         )
         if isinstance(reply, PauseSignal):
             return reply
@@ -220,8 +215,10 @@ class ToolBatchExecution:
         return await self._invoke_call(call)
 
     async def _request_interaction(
-        self, channel: InteractionChannel, pending: PendingInteraction
+        self, pending: PendingInteraction
     ) -> InteractionResponse | PauseSignal:
+        channel = self.turn.runner.interaction
+        assert channel is not None
         await self.queue.put(InteractionRequestedEvent(pending=pending))
         reply = await channel.request(self.turn.session_id, pending)
         if isinstance(reply, InteractionResponse):
@@ -254,12 +251,10 @@ class ToolBatchExecution:
                 req: InteractionRequest,
             ) -> InteractionResponse | PauseSignal:
                 nonlocal pause, stopped
-                assert channel is not None
                 reply = await self._request_interaction(
-                    channel,
                     PendingInteraction(
                         request=req, stage="tool", tool_call_ids=(call.id,)
-                    ),
+                    )
                 )
                 if isinstance(reply, PauseSignal):
                     pause = pause or reply
@@ -285,7 +280,7 @@ class ToolBatchExecution:
             session_id=self.turn.session_id,
             tool_call_id=call.id,
             workspace=self.turn.workspace,
-            tool_args=dict(self.turn.ctx.tool_args),
+            tool_arguments=dict(self.turn.ctx.tool_arguments),
             state=self.turn.ctx.state,
             request_interaction=request_interaction,
         )
@@ -331,28 +326,22 @@ def rejected_outcome(
     )
 
 
-@dataclass(frozen=True)
-class _ApprovalPrompt:
-    channel: InteractionChannel
-    request: InteractionRequest
-
-
-_IndexedApproval: TypeAlias = tuple[int, ToolCall, _ApprovalPrompt]
+_IndexedApproval: TypeAlias = tuple[int, ToolCall, InteractionRequest]
 
 
 def _merge_approval_request(
     approval_batch: Sequence[_IndexedApproval],
 ) -> InteractionRequest:
     if len(approval_batch) == 1:
-        return approval_batch[0][2].request
+        return approval_batch[0][2]
     merged: list[dict[str, Any]] = []
-    for _, call, prompt in approval_batch:
-        items = prompt.request.payload.get("tool_calls")
+    for _, call, request in approval_batch:
+        items = request.payload.get("tool_calls")
         if isinstance(items, list) and items:
             merged.extend(items)
         else:
-            merged.append({"id": call.id, "name": call.name, "args": call.arguments})
+            merged.extend(build_approval_request((call,)).payload["tool_calls"])
     return InteractionRequest(
         kind="tool_approval",
-        payload={"type": "tool_approval", "tool_calls": merged},
+        payload={"tool_calls": merged},
     )

@@ -1185,7 +1185,7 @@ async def test_anyllm_catalog_resolution_and_max_tokens_contract() -> None:
 
     auto_client = AnyLLMClient("openai", "gpt-5.4", client=stub)  # type: ignore[arg-type]
     await auto_client.prepare()
-    assert auto_client.model_info is not None
+    assert auto_client.model_profile is not None
     assert auto_client.context_window == 1_050_000
     assert auto_client.max_input_tokens == 922_000
     assert auto_client.options.max_tokens is None
@@ -1194,7 +1194,7 @@ async def test_anyllm_catalog_resolution_and_max_tokens_contract() -> None:
         "openai", "totally-private-unknown-model", client=stub
     )  # type: ignore[arg-type]
     await unknown_client.prepare()
-    assert unknown_client.model_info is None
+    assert unknown_client.model_profile is None
     assert unknown_client.context_window == DEFAULT_CONTEXT_WINDOW
     assert unknown_client.max_input_tokens is None
 
@@ -1205,14 +1205,14 @@ async def test_anyllm_catalog_resolution_and_max_tokens_contract() -> None:
         client=stub,  # type: ignore[arg-type]
     )
     await pinned_client.prepare()
-    assert pinned_client.model_info is not None
+    assert pinned_client.model_profile is not None
     assert pinned_client.context_window == 128_000
 
     override_client = AnyLLMClient(
         "openai", "gpt-5.4", context_window=65_536, client=stub
     )  # type: ignore[arg-type]
     await override_client.prepare()
-    assert override_client.model_info is None
+    assert override_client.model_profile is None
     assert override_client.context_window == 65_536
     assert override_client.max_input_tokens is None
 

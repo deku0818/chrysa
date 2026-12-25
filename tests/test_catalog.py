@@ -14,10 +14,10 @@ from chrysa import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_TOKENS,
     AnyLLMClient,
-    ModelInfo,
+    ModelProfile,
     ModelRequest,
     UserMessage,
-    resolve_model_info,
+    resolve_model_profile,
     search_models,
 )
 from chrysa.llm.catalog import _reset_catalog_cache
@@ -64,26 +64,26 @@ def _msg_ok_events() -> list[Any]:
 
 
 async def test_catalog_official_preference_and_limit_sanitization() -> None:
-    sonnet = await resolve_model_info("claude-sonnet-4-6")
-    assert isinstance(sonnet, ModelInfo)
+    sonnet = await resolve_model_profile("claude-sonnet-4-6")
+    assert isinstance(sonnet, ModelProfile)
     assert sonnet.context_window == 1_000_000
     assert sonnet.max_tokens == 128_000
     assert sonnet.reasoning_efforts == ("low", "medium", "high", "max")
     assert sonnet.reasoning_toggle is True
 
-    eden_sonnet = await resolve_model_info(
+    eden_sonnet = await resolve_model_profile(
         "ep-1", catalog_model="edenai/claude-sonnet-4-6"
     )
     assert eden_sonnet is not None
     assert eden_sonnet.context_window == 200_000
     assert eden_sonnet.max_tokens == 64_000
 
-    ds_chat = await resolve_model_info("deepseek-chat")
+    ds_chat = await resolve_model_profile("deepseek-chat")
     assert ds_chat is not None
     assert ds_chat.context_window == 131_072
     assert ds_chat.max_tokens is None
 
-    gpt5 = await resolve_model_info("gpt-5", provider="openai")
+    gpt5 = await resolve_model_profile("gpt-5", provider="openai")
     assert gpt5 is not None
     assert gpt5.context_window == 400_000
     assert gpt5.max_input_tokens == 272_000
@@ -91,40 +91,40 @@ async def test_catalog_official_preference_and_limit_sanitization() -> None:
 
 
 async def test_catalog_manual_vs_auto_resolution_and_search() -> None:
-    pinned = await resolve_model_info(
+    pinned = await resolve_model_profile(
         "ep-202605-internal", catalog_model="deepseek/deepseek-reasoner"
     )
     assert pinned is not None and pinned.model == "deepseek-reasoner"
 
     with pytest.raises(ValueError, match="not found"):
-        await resolve_model_info("gpt-5", catalog_model="nonexistent-model-xyz")
+        await resolve_model_profile("gpt-5", catalog_model="nonexistent-model-xyz")
     with pytest.raises(ValueError, match="must not be empty"):
-        await resolve_model_info("gpt-5", catalog_model="   ")
+        await resolve_model_profile("gpt-5", catalog_model="   ")
 
     assert (
-        hit := await resolve_model_info("gemini-2.5-pro", provider="gemini")
+        hit := await resolve_model_profile("gemini-2.5-pro", provider="gemini")
     ) is not None and hit.context_window == 1_048_576
     assert (
-        hit := await resolve_model_info("plan-glm-5")
+        hit := await resolve_model_profile("plan-glm-5")
     ) is not None and hit.model == "glm-5"
     assert (
-        hit := await resolve_model_info("custom-deepseek-reasoner")
+        hit := await resolve_model_profile("custom-deepseek-reasoner")
     ) is not None and hit.model == "deepseek-reasoner"
     assert (
-        hit := await resolve_model_info("gpt-5-2025-08-07")
+        hit := await resolve_model_profile("gpt-5-2025-08-07")
     ) is not None and hit.model == "gpt-5"
     assert (
-        hit := await resolve_model_info("gemini-2.5-pro-preview")
+        hit := await resolve_model_profile("gemini-2.5-pro-preview")
     ) is not None and hit.model == "gemini-2.5-pro"
     assert (
-        hit := await resolve_model_info("claude-4.5-sonnet")
+        hit := await resolve_model_profile("claude-4.5-sonnet")
     ) is not None and hit.model == "claude-sonnet-4-5"
     assert (
-        hit := await resolve_model_info("claude-sonet-4-6")
+        hit := await resolve_model_profile("claude-sonet-4-6")
     ) is not None and hit.model == "claude-sonnet-4-6"
 
-    assert await resolve_model_info("gemini-2.9-pro-preview") is None
-    assert await resolve_model_info("my-completely-private-corp-llm") is None
+    assert await resolve_model_profile("gemini-2.9-pro-preview") is None
+    assert await resolve_model_profile("my-completely-private-corp-llm") is None
 
     assert await search_models("") == []
     assert await search_models("sonnet", limit=0) == []
@@ -172,7 +172,7 @@ async def test_explicit_limits_skip_models_dev_completely(
     await comp_client.prepare()
     await comp_client.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
     assert comp_client.context_window == 128_000
-    assert comp_client.model_info is None
+    assert comp_client.model_profile is None
 
     msg_stub = _StubAnyLLM(_msg_ok_events())
     msg_client = AnyLLMClient(
@@ -186,7 +186,7 @@ async def test_explicit_limits_skip_models_dev_completely(
     await msg_client.prepare()
     await msg_client.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
     assert msg_stub.calls[0]["max_tokens"] == 16_384
-    assert msg_client.model_info is None
+    assert msg_client.model_profile is None
 
 
 async def test_auto_fetch_ttl_cache_and_offline_fallback(
@@ -223,13 +223,13 @@ async def test_auto_fetch_ttl_cache_and_offline_fallback(
 
     monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
 
-    info = await resolve_model_info("gpt-5.4", provider="openai")
+    info = await resolve_model_profile("gpt-5.4", provider="openai")
     assert calls == 1
     assert cache_file.exists()
     assert info is not None and info.context_window == 1_050_000
 
     _reset_catalog_cache()
-    info_from_disk = await resolve_model_info("gpt-5.4", provider="openai")
+    info_from_disk = await resolve_model_profile("gpt-5.4", provider="openai")
     assert calls == 1
     assert info_from_disk == info
 
@@ -237,7 +237,7 @@ async def test_auto_fetch_ttl_cache_and_offline_fallback(
     os.utime(cache_file, (expired_mtime, expired_mtime))
     _reset_catalog_cache()
     should_fail = True
-    stale_ok = await resolve_model_info("gpt-5.4", provider="openai")
+    stale_ok = await resolve_model_profile("gpt-5.4", provider="openai")
     assert calls == 2
     assert stale_ok == info
 
@@ -259,5 +259,5 @@ async def test_auto_fetch_ttl_cache_and_offline_fallback(
     assert offline_client.context_window == DEFAULT_CONTEXT_WINDOW
     assert offline_stub.calls[0]["max_tokens"] == DEFAULT_MAX_TOKENS
 
-    await resolve_model_info("gpt-5.4")
+    await resolve_model_profile("gpt-5.4")
     assert calls == 3

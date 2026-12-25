@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from chrysa.llm.base import ModelRequest
@@ -23,7 +24,9 @@ class RunObserver(Protocol):
     async def on_error(self, session_id: str, error: Exception) -> None: ...
 
 
-class NullObserver:
+class BaseRunObserver:
+    """Standard no-op base class for read-only lifecycle observers."""
+
     async def on_event(self, session_id: str, event: RuntimeEvent) -> None: ...
     async def on_model_start(self, session_id: str, request: ModelRequest) -> None: ...
     async def on_model_end(
@@ -36,9 +39,16 @@ class NullObserver:
     async def on_error(self, session_id: str, error: Exception) -> None: ...
 
 
-class CompositeObserver:
-    def __init__(self, observers: Sequence[RunObserver] = ()) -> None:
-        self._observers: tuple[RunObserver, ...] = tuple(observers)
+class NullObserver(BaseRunObserver):
+    pass
+
+
+@dataclass(frozen=True)
+class CompositeObserver(BaseRunObserver):
+    observers: Sequence[RunObserver] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "observers", tuple(self.observers))
 
     async def on_event(self, session_id: str, event: RuntimeEvent) -> None:
         await self._notify(lambda obs: obs.on_event(session_id, event))
@@ -61,14 +71,14 @@ class CompositeObserver:
         await self._notify(lambda obs: obs.on_error(session_id, error))
 
     async def _notify(self, call: Callable[[RunObserver], Awaitable[None]]) -> None:
-        for observer in self._observers:
+        for observer in self.observers:
             try:
                 await call(observer)
             except Exception:
                 continue
 
 
-class LoggingObserver(NullObserver):
+class LoggingObserver(BaseRunObserver):
     def __init__(self, logger: logging.Logger | None = None) -> None:
         self._logger = logger or logging.getLogger("chrysa.runner")
 

@@ -1,14 +1,19 @@
-from chrysa.interaction.base import (
-    Allow,
-    AllowAllAuthorizer,
-    Ask,
-    AuthDecision,
-    Deny,
-    InteractionChannel,
-    ToolAuthorizer,
-)
+from chrysa.interaction.base import InteractionChannel
 from chrysa.interaction.durable import DurableInteractionChannel
 from chrysa.interaction.local import LocalInteractionChannel
+from chrysa.interaction.policy import (
+    DEFAULT_TOOL_POLICY,
+    Allow,
+    AllowAllPolicy,
+    Ask,
+    BaseToolPolicy,
+    Deny,
+    PolicyAction,
+    PolicyDecision,
+    RulePolicy,
+    ToolPolicy,
+    build_approval_request,
+)
 from chrysa.types.interaction import (
     InteractionRequest,
     InteractionResponse,
@@ -18,10 +23,11 @@ from chrysa.types.interaction import (
 )
 
 __all__ = [
+    "DEFAULT_TOOL_POLICY",
     "Allow",
-    "AllowAllAuthorizer",
+    "AllowAllPolicy",
     "Ask",
-    "AuthDecision",
+    "BaseToolPolicy",
     "Deny",
     "DurableInteractionChannel",
     "InteractionChannel",
@@ -31,5 +37,9 @@ __all__ = [
     "LocalInteractionChannel",
     "PauseSignal",
     "PendingInteraction",
-    "ToolAuthorizer",
+    "PolicyAction",
+    "PolicyDecision",
+    "RulePolicy",
+    "ToolPolicy",
+    "build_approval_request",
 ]

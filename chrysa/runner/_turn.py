@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from chrysa.hooks.inject import apply_hook_additions, build_hook_reminders
-from chrysa.hooks.schema import HookBlock, HookContext, HookEvent
+from chrysa.hooks.schema import HookContext, HookDeny, HookEvent
 from chrysa.llm.base import (
     ModelCompletedEvent,
     ModelError,
@@ -103,11 +103,11 @@ class SessionTurn:
             self.hook_ctx("UserPromptSubmit", (*history, *leading, user_msg))
         )
         if (
-            block := next((r for r in results if isinstance(r, HookBlock)), None)
+            deny := next((r for r in results if isinstance(r, HookDeny)), None)
         ) is not None:
             yield await self.emit(
                 ErrorEvent(
-                    message=block.reason or "Blocked by hook", code="hook_blocked"
+                    message=deny.reason or "Blocked by hook", code="hook_blocked"
                 )
             )
             yield await self.emit(self.turn_end(None))
@@ -169,15 +169,15 @@ class SessionTurn:
             yield await self.emit(self.turn_end(last_assistant))
             return
 
-        if pending.stage == "authorize":
-            targets, rejected = _authorized_targets(pending, response, dangling)
+        if pending.stage == "approval":
+            targets, rejected = _approved_targets(pending, response, dangling)
             if targets:
                 allow_stop = last_assistant is not None and len(targets) == len(
                     last_assistant.tool_calls
                 )
                 async for ev in self.run_tools(
                     targets,
-                    authorized=True,
+                    approved=True,
                     pre_outcomes=rejected,
                     assistant_message=last_assistant,
                     allow_stop=allow_stop,
@@ -357,7 +357,7 @@ class SessionTurn:
         self,
         calls: Sequence[ToolCall],
         *,
-        authorized: bool = False,
+        approved: bool = False,
         pre_outcomes: Mapping[str, ToolOutcome] | None = None,
         assistant_message: AssistantMessage | None = None,
         allow_stop: bool = True,
@@ -368,7 +368,7 @@ class SessionTurn:
             tool_map={t.name: t for t in await self.runner.tools.get_tools()},
         )
         task = asyncio.create_task(
-            batch.run(calls, authorized=authorized, pre_outcomes=pre_outcomes)
+            batch.run(calls, approved=approved, pre_outcomes=pre_outcomes)
         )
         try:
             while (event := await batch.queue.get()) is not None:
@@ -611,7 +611,7 @@ class SessionTurn:
         stop_result = await self.runner.hooks.dispatch_first(
             self.hook_ctx("Stop", history, {"stop_hook_active": state.stop_hook_active})
         )
-        if isinstance(stop_result, HookBlock):
+        if isinstance(stop_result, HookDeny):
             state.stop_hook_active = True
             reason = stop_result.reason.strip() or "Stop blocked by hook. Continue."
             await self._append([UserMessage.synthetic(wrap_tag(REMINDER_TAG, reason))])
@@ -712,7 +712,7 @@ class SessionTurn:
             tool_call_id=call.id,
             session_id=self.session_id,
             workspace=self.workspace,
-            tool_args=dict(self.ctx.tool_args),
+            tool_arguments=dict(self.ctx.tool_arguments),
             state=self.ctx.state,
         )
 
@@ -846,7 +846,7 @@ def _strip_malformed_calls(message: AssistantMessage) -> AssistantMessage:
     )
 
 
-def _authorized_targets(
+def _approved_targets(
     pending: PendingInteraction,
     response: InteractionResponse,
     dangling: Sequence[ToolCall],
@@ -894,7 +894,7 @@ def _stopped_call_result(
 ) -> ToolResult:
     if batch_pos is None:
         return ToolResult.error("Turn stopped.")
-    if pending.stage == "authorize":
+    if pending.stage == "approval":
         return rejected_outcome(
             call, response, resolve_batch_decision(response, call.id, batch_pos)
         ).result

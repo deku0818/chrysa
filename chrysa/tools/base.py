@@ -29,7 +29,7 @@ class ToolContext:
     session_id: str = ""
     tool_call_id: str = ""
     workspace: str = ""
-    tool_args: dict[str, Any] = field(default_factory=dict)
+    tool_arguments: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     request_interaction: InteractionRequester | None = None
 
@@ -83,7 +83,7 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     handler: ToolHandler
-    validate_args: bool = True
+    validate_arguments: bool = True
     timeout: float | None = None
 
     def __post_init__(self) -> None:
@@ -98,18 +98,18 @@ class Tool:
         )
 
     async def execute(
-        self, arguments: dict[str, Any], ctx: ToolContext | None = None
+        self, arguments: dict[str, Any], context: ToolContext | None = None
     ) -> ToolResult:
-        call_ctx = ctx or ToolContext()
+        ctx = context or ToolContext()
         if (
-            self.validate_args
+            self.validate_arguments
             and self.parameters
             and (err := _validate_arguments(arguments, self.parameters)) is not None
         ):
             return ToolResult.error(f"Invalid arguments for '{self.name}': {err}")
         try:
             async with asyncio.timeout(self.timeout) as cm:
-                return await self.handler(arguments, call_ctx)
+                return await self.handler(arguments, ctx)
         except Exception as exc:
             if isinstance(exc, TimeoutError) and cm.expired():
                 return ToolResult.error(
@@ -124,7 +124,7 @@ class ToolProvider(Protocol):
 
 
 @overload
-def tool(fn: Callable[..., Any]) -> Tool: ...
+def tool(func: Callable[..., Any]) -> Tool: ...
 
 
 @overload
@@ -132,19 +132,19 @@ def tool(
     *,
     name: str | None = None,
     description: str | None = None,
-    args_schema: type[BaseModel] | dict[str, Any] | None = None,
-    validate_args: bool = True,
+    schema: type[BaseModel] | dict[str, Any] | None = None,
+    validate_arguments: bool = True,
     timeout: float | None = None,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
 def tool(
-    fn: Callable[..., Any] | None = None,
+    func: Callable[..., Any] | None = None,
     *,
     name: str | None = None,
     description: str | None = None,
-    args_schema: type[BaseModel] | dict[str, Any] | None = None,
-    validate_args: bool = True,
+    schema: type[BaseModel] | dict[str, Any] | None = None,
+    validate_arguments: bool = True,
     timeout: float | None = None,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
     """Decorator turning a sync or async Python function into a Chrysa Tool.
@@ -154,14 +154,16 @@ def tool(
     call time and excluded from the LLM JSON Schema.
     """
 
-    def decorator(func: Callable[..., Any]) -> Tool:
-        tool_name = name or func.__name__
+    def decorator(target: Callable[..., Any]) -> Tool:
+        tool_name = name or target.__name__
         tool_desc = inspect.cleandoc(
-            description if description is not None else (func.__doc__ or "")
+            description if description is not None else (target.__doc__ or "")
         )
-        ctx_param, fields = _inspect_tool_signature(func)
-        schema, schema_model = _resolve_tool_schema(func.__name__, fields, args_schema)
-        is_async = inspect.iscoroutinefunction(func)
+        ctx_param, fields = _inspect_tool_signature(target)
+        resolved_schema, schema_model = _resolve_tool_schema(
+            target.__name__, fields, schema
+        )
+        is_async = inspect.iscoroutinefunction(target)
 
         async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             if schema_model is not None:
@@ -172,22 +174,22 @@ def tool(
             if ctx_param is not None:
                 call_kwargs[ctx_param] = ctx
             out = (
-                await func(**call_kwargs)
+                await target(**call_kwargs)
                 if is_async
-                else await asyncio.to_thread(func, **call_kwargs)
+                else await asyncio.to_thread(target, **call_kwargs)
             )
             return ToolResult.from_value(out)
 
         return Tool(
             name=tool_name,
             description=tool_desc,
-            parameters=schema,
+            parameters=resolved_schema,
             handler=_handler,
-            validate_args=validate_args,
+            validate_arguments=validate_arguments,
             timeout=timeout,
         )
 
-    return decorator(fn) if fn is not None else decorator
+    return decorator(func) if func is not None else decorator
 
 
 def _validate_arguments(
@@ -245,16 +247,16 @@ def _inspect_tool_signature(
 def _resolve_tool_schema(
     func_name: str,
     model_fields: dict[str, Any],
-    args_schema: type[BaseModel] | dict[str, Any] | None,
+    schema: type[BaseModel] | dict[str, Any] | None,
 ) -> tuple[dict[str, Any], type[BaseModel] | None]:
-    if isinstance(args_schema, dict):
-        return dict(args_schema), None
-    if isinstance(args_schema, type) and issubclass(args_schema, BaseModel):
-        return args_schema.model_json_schema(), args_schema
+    if isinstance(schema, dict):
+        return dict(schema), None
+    if isinstance(schema, type) and issubclass(schema, BaseModel):
+        return schema.model_json_schema(), schema
     if not model_fields:
         return {"type": "object", "properties": {}}, None
 
     dyn_model = create_model(f"{func_name}_Args", **model_fields)
-    schema = dyn_model.model_json_schema()
-    schema.pop("title", None)
-    return schema, dyn_model
+    json_schema = dyn_model.model_json_schema()
+    json_schema.pop("title", None)
+    return json_schema, dyn_model

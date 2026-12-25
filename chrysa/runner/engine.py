@@ -6,15 +6,17 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 from chrysa.compact.base import BaseCompactor
+from chrysa.compact.compactor import DEFAULT_COMPACTOR
 from chrysa.hooks.dispatch import HookRegistry
-from chrysa.interaction.base import (
-    AllowAllAuthorizer,
-    InteractionChannel,
-    ToolAuthorizer,
-)
+from chrysa.interaction.base import InteractionChannel
 from chrysa.interaction.durable import DurableInteractionChannel
+from chrysa.interaction.policy import DEFAULT_TOOL_POLICY, ToolPolicy
 from chrysa.llm.base import BaseModelClient
-from chrysa.observability.base import CompositeObserver, NullObserver, RunObserver
+from chrysa.observability.base import (
+    CompositeObserver,
+    NullObserver,
+    RunObserver,
+)
 from chrysa.runner._turn import (
     CompactCooldownTracker,
     SessionTurn,
@@ -26,7 +28,7 @@ from chrysa.runner.config import RunContext, RunnerConfig, RunResult
 from chrysa.stores.base import BaseSessionStore, SessionRecord
 from chrysa.stores.memory import MemorySessionStore
 from chrysa.tools.base import Tool, ToolProvider
-from chrysa.tools.offload import DEFAULT_TOOL_OFFLOADER, ToolOffloader
+from chrysa.tools.offload import DEFAULT_TOOL_OFFLOADER, BaseToolOffloader
 from chrysa.tools.registry import ToolRegistry
 from chrysa.types import (
     SYNTHETIC_META_KEY,
@@ -50,7 +52,7 @@ ToolSource: TypeAlias = ToolRegistry | ToolProvider | Sequence[Tool]
 
 class AgentRunner:
     """Stateless async agent facade composing pluggable model, store, tools,
-    hooks, authorizer, interaction channel, compactor, tool offloader, and observer.
+    hooks, tool policy, interaction channel, compactor, tool offloader, and observer.
     """
 
     def __init__(
@@ -61,11 +63,11 @@ class AgentRunner:
         workspace: str | Path | None = None,
         tools: ToolSource = (),
         store: BaseSessionStore | None = None,
-        compactor: BaseCompactor | None = None,
+        compactor: BaseCompactor | None = DEFAULT_COMPACTOR,
         hooks: HookRegistry | None = None,
-        authorizer: ToolAuthorizer | None = None,
+        tool_policy: ToolPolicy | None = None,
         interaction: InteractionSpec = None,
-        offloader: ToolOffloader | None = DEFAULT_TOOL_OFFLOADER,
+        offloader: BaseToolOffloader | None = DEFAULT_TOOL_OFFLOADER,
         observer: ObserverSpec = None,
         config: RunnerConfig | None = None,
     ) -> None:
@@ -74,14 +76,14 @@ class AgentRunner:
         self.workspace: str = str(workspace) if workspace is not None else ""
         self.tools: ToolRegistry = _resolve_tools(tools)
         self.store: BaseSessionStore = store or MemorySessionStore()
-        self.compactor = compactor
+        self.compactor: BaseCompactor | None = compactor
         self.hooks = hooks or HookRegistry()
-        self.authorizer: ToolAuthorizer = authorizer or AllowAllAuthorizer()
+        self.tool_policy: ToolPolicy = tool_policy or DEFAULT_TOOL_POLICY
         self._interaction_spec: InteractionSpec = interaction
         self.interaction: InteractionChannel | None = _resolve_interaction(
             interaction, self.store
         )
-        self.offloader = offloader
+        self.offloader: BaseToolOffloader | None = offloader
         self.observer: RunObserver = _resolve_observer(observer)
         self.config: RunnerConfig = config or RunnerConfig()
         self._compact_cooldowns = CompactCooldownTracker()
@@ -96,9 +98,9 @@ class AgentRunner:
         store: BaseSessionStore | Unset = UNSET,
         compactor: BaseCompactor | Unset | None = UNSET,
         hooks: HookRegistry | Unset = UNSET,
-        authorizer: ToolAuthorizer | Unset = UNSET,
+        tool_policy: ToolPolicy | Unset | None = UNSET,
         interaction: InteractionSpec | Unset = UNSET,
-        offloader: ToolOffloader | Unset | None = UNSET,
+        offloader: BaseToolOffloader | Unset | None = UNSET,
         observer: ObserverSpec | Unset = UNSET,
         config: RunnerConfig | Unset = UNSET,
     ) -> AgentRunner:
@@ -107,12 +109,12 @@ class AgentRunner:
         derived = AgentRunner(
             resolve_unset(model, self.model),
             system_prompt=resolve_unset(system_prompt, self.system_prompt),
-            workspace=resolve_unset(workspace, self.workspace or None),
+            workspace=resolve_unset(workspace, self.workspace),
             tools=resolve_unset(tools, self.tools),
             store=resolved_store,
             compactor=resolve_unset(compactor, self.compactor),
             hooks=resolve_unset(hooks, self.hooks),
-            authorizer=resolve_unset(authorizer, self.authorizer),
+            tool_policy=resolve_unset(tool_policy, self.tool_policy),
             interaction=resolve_unset(interaction, self._interaction_spec),
             offloader=resolve_unset(offloader, self.offloader),
             observer=resolve_unset(observer, self.observer),
@@ -309,14 +311,15 @@ def _resolve_tools(tools: ToolSource) -> ToolRegistry:
     return ToolRegistry(tools)
 
 
+_NULL_OBSERVER = NullObserver()
+
+
 def _resolve_observer(observer: ObserverSpec) -> RunObserver:
-    if observer is None:
-        return NullObserver()
-    if isinstance(observer, RunObserver):
-        return observer
-    items = list(observer)
+    if observer is None or isinstance(observer, RunObserver):
+        return observer or _NULL_OBSERVER
+    items = tuple(observer)
     if not items:
-        return NullObserver()
+        return _NULL_OBSERVER
     return items[0] if len(items) == 1 else CompositeObserver(items)
 
 

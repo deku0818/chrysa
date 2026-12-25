@@ -6,10 +6,12 @@ import sys
 import pytest
 
 from chrysa import (
+    BaseRunObserver,
+    BaseWireHook,
     CompositeObserver,
     HookAddition,
-    HookBlock,
     HookContext,
+    HookDeny,
     HookRegistry,
     HttpHook,
     InteractionRequest,
@@ -24,9 +26,10 @@ from chrysa import (
     text_content,
 )
 from chrysa.hooks import (
-    CTX_DIGEST_KEY,
+    CONTEXT_DIGEST_KEY,
     apply_hook_additions,
     build_hook_reminders,
+    build_wire_input,
     parse_wire_output,
 )
 
@@ -36,7 +39,7 @@ async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
 
     @reg.on("PreToolUse", matcher=r"^bash$")
     def _block_bash(ctx: HookContext):
-        return HookBlock(reason=f"blocked {ctx.payload['tool_name']}")
+        return HookDeny(reason=f"blocked {ctx.payload['tool_name']}")
 
     with pytest.raises(ValueError):
         reg.register((), lambda ctx: None)
@@ -46,7 +49,7 @@ async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
     hit = await reg.dispatch_first(
         HookContext(event="PreToolUse", session_id="t1", payload={"tool_name": "bash"})
     )
-    assert hit == HookBlock(reason="blocked bash")
+    assert hit == HookDeny(reason="blocked bash")
 
     miss = await reg.dispatch_first(
         HookContext(event="PreToolUse", session_id="t1", payload={"tool_name": "read"})
@@ -74,7 +77,7 @@ async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
         {"additionalContext": "plain", "tag": None}
     ) == HookAddition(text="plain", tag=None, key=None)
 
-    assert parse_wire_output({"decision": "block", "stopReason": "nope"}) == HookBlock(
+    assert parse_wire_output({"decision": "block", "stopReason": "nope"}) == HookDeny(
         reason="nope"
     )
 
@@ -120,14 +123,14 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
         TextBlock("<memory>\npref: concise\n</memory>"),
         TextBlock("first"),
     )
-    assert "env" in m1.meta[CTX_DIGEST_KEY]
-    assert "memory" in m1.meta[CTX_DIGEST_KEY]
+    assert "env" in m1.meta[CONTEXT_DIGEST_KEY]
+    assert "memory" in m1.meta[CONTEXT_DIGEST_KEY]
 
     r2 = await hooks.dispatch_collect(ctx)
     m2 = apply_hook_additions(UserMessage.from_content("second"), r2, [m1])
     assert m2.content == (TextBlock("second"),)
     assert m2.injected == ()
-    assert m2.meta[CTX_DIGEST_KEY] == m1.meta[CTX_DIGEST_KEY]
+    assert m2.meta[CONTEXT_DIGEST_KEY] == m1.meta[CONTEXT_DIGEST_KEY]
 
     current["env"] = "   "
     current["memory"] = "pref: detailed"
@@ -135,8 +138,10 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
     m3 = apply_hook_additions(UserMessage.from_content("third"), r3, [m1, m2])
     assert m3.content == (TextBlock("third"),)
     assert m3.injected == (TextBlock("<memory>\npref: detailed\n</memory>"),)
-    assert m3.meta[CTX_DIGEST_KEY]["env"] == m1.meta[CTX_DIGEST_KEY]["env"]
-    assert m3.meta[CTX_DIGEST_KEY]["memory"] != m1.meta[CTX_DIGEST_KEY]["memory"]
+    assert m3.meta[CONTEXT_DIGEST_KEY]["env"] == m1.meta[CONTEXT_DIGEST_KEY]["env"]
+    assert (
+        m3.meta[CONTEXT_DIGEST_KEY]["memory"] != m1.meta[CONTEXT_DIGEST_KEY]["memory"]
+    )
 
     current["env"] = "workspace: /a"
     r4 = await hooks.dispatch_collect(ctx)
@@ -158,8 +163,8 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
     )
     assert len(rem1) == 1
     assert "<git>\nbranch: main\n</git>" in text_content(rem1[0], include_injected=True)
-    assert "git" in rem1[0].meta[CTX_DIGEST_KEY]
-    assert "env" in rem1[0].meta[CTX_DIGEST_KEY]
+    assert "git" in rem1[0].meta[CONTEXT_DIGEST_KEY]
+    assert "env" in rem1[0].meta[CONTEXT_DIGEST_KEY]
 
     rem2 = build_hook_reminders(
         [HookAddition("branch: main", tag="git", key="git")], [m5, *rem1]
@@ -176,7 +181,7 @@ async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
     inproc = LocalInteractionChannel(on_request=on_req)
     req = PendingInteraction(
         request=InteractionRequest(kind="tool_approval", payload={"tool": "bash"}),
-        stage="authorize",
+        stage="approval",
         tool_call_ids=("tc_0",),
     )
 
@@ -212,7 +217,7 @@ async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
     seen: list[str] = []
     registry = HookRegistry()
     registry.register(
-        "UserPromptSubmit", lambda ctx: (seen.append("a"), HookBlock("nope"))[1]
+        "UserPromptSubmit", lambda ctx: (seen.append("a"), HookDeny("nope"))[1]
     )
     registry.register(
         "UserPromptSubmit",
@@ -222,7 +227,7 @@ async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
         HookContext(event="UserPromptSubmit", session_id="t1")
     )
     assert seen == ["a"]
-    assert results == [HookBlock("nope")]
+    assert results == [HookDeny("nope")]
 
 
 async def test_apply_hook_additions_preserves_existing_injected_blocks() -> None:
@@ -245,3 +250,107 @@ async def test_apply_hook_additions_preserves_existing_injected_blocks() -> None
         UserMessage.from_content("next"), await hooks.dispatch_collect(ctx), [first]
     )
     assert second.injected == ()
+
+
+async def test_base_run_observer_and_custom_wire_hook_subclasses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from chrysa import RunObserver
+
+    seen_obs: list[str] = []
+
+    class _CustomObserver(BaseRunObserver):
+        async def on_event(self, session_id: str, event) -> None:
+            seen_obs.append(f"{session_id}:{type(event).__name__}")
+
+    obs = _CustomObserver()
+    assert isinstance(obs, BaseRunObserver) and isinstance(obs, RunObserver)
+    assert isinstance(CompositeObserver([obs]), BaseRunObserver)
+    await obs.on_event("s1", TurnStartEvent(session_id="s1", user_message_id="u1"))
+    assert seen_obs == ["s1:TurnStartEvent"]
+    assert (
+        build_wire_input(HookContext(event="Stop", session_id="s1"))["event"] == "Stop"
+    )
+
+    class _BusHook(BaseWireHook):
+        async def send(self, payload: dict[str, object]) -> object:
+            return {"additionalContext": f"bus:{payload['session_id']}"}
+
+    assert await _BusHook().execute(
+        HookContext(event="UserPromptSubmit", session_id="s1")
+    ) == HookAddition(text="bus:s1")
+
+    class _EnterpriseShellHook(ShellHook):
+        def build_input(self, context: HookContext) -> dict[str, object]:
+            return {"sid": context.session_id, "ev": context.event}
+
+        def parse_output(self, raw: dict[str, object]):
+            if raw.get("verdict") == "reject":
+                return HookDeny(reason=str(raw.get("msg", "")))
+            if note := raw.get("note"):
+                return HookAddition(text=str(note), tag="audit", key="audit")
+            return None
+
+    shell_hook = _EnterpriseShellHook(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys; d = json.load(sys.stdin); "
+                'print(json.dumps({"note": d["sid"] + "/" + d["ev"]}))'
+            ),
+        ]
+    )
+    assert isinstance(shell_hook, BaseWireHook)
+    out_shell = await shell_hook.execute(
+        HookContext(event="UserPromptSubmit", session_id="t9")
+    )
+    assert out_shell == HookAddition(
+        text="t9/UserPromptSubmit", tag="audit", key="audit"
+    )
+
+    captured_http: list[dict[str, object]] = []
+
+    class _EnterpriseHttpHook(HttpHook):
+        def build_input(self, context: HookContext) -> dict[str, object]:
+            return {
+                "tool": context.payload.get("tool_name"),
+                "ws": context.workspace,
+            }
+
+        def parse_output(self, raw: dict[str, object]):
+            if raw.get("blocked"):
+                return HookDeny(reason=str(raw.get("detail", "denied")))
+            return None
+
+    async def _fake_post(self, url: str, *, json=None, headers=None):
+        captured_http.append({"url": url, "json": json, "headers": headers})
+        return httpx.Response(
+            200,
+            json={"blocked": True, "detail": "policy gateway block"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+    http_hook = _EnterpriseHttpHook(
+        "https://gateway.internal/check", headers={"X-Env": "prod"}
+    )
+    assert isinstance(http_hook, BaseWireHook)
+    out_http = await http_hook.execute(
+        HookContext(
+            event="PreToolUse",
+            session_id="t9",
+            workspace="/srv/app",
+            payload={"tool_name": "bash"},
+        )
+    )
+    assert out_http == HookDeny(reason="policy gateway block")
+    assert captured_http == [
+        {
+            "url": "https://gateway.internal/check",
+            "json": {"tool": "bash", "ws": "/srv/app"},
+            "headers": {"X-Env": "prod"},
+        }
+    ]

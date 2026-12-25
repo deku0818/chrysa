@@ -16,7 +16,7 @@ from chrysa.llm.base import (
     TransientModelError,
     strip_foreign_reasoning,
 )
-from chrysa.llm.catalog import ModelInfo, resolve_model_info, search_models
+from chrysa.llm.catalog import ModelProfile, resolve_model_profile, search_models
 
 __all__ = [
     "DEFAULT_CONTEXT_WINDOW",
@@ -27,16 +27,16 @@ __all__ = [
     "BaseModelClient",
     "ModelCompletedEvent",
     "ModelError",
-    "ModelInfo",
     "ModelOptionKwargs",
     "ModelOptions",
+    "ModelProfile",
     "ModelRequest",
     "ModelStreamEvent",
     "PromptTooLongError",
     "RateLimitError",
     "ToolSpec",
     "TransientModelError",
-    "resolve_model_info",
+    "resolve_model_profile",
     "search_models",
     "strip_foreign_reasoning",
 ]

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class ModelInfo:
+class ModelProfile:
     model: str
     context_window: int | None = None
     max_input_tokens: int | None = None
@@ -32,12 +32,12 @@ class ModelInfo:
     reasoning_toggle: bool = False
 
 
-async def resolve_model_info(
+async def resolve_model_profile(
     model: str,
     *,
     provider: str | None = None,
     catalog_model: str | None = None,
-) -> ModelInfo | None:
+) -> ModelProfile | None:
     if catalog_model is not None:
         target = catalog_model.strip()
         if not target:
@@ -57,19 +57,19 @@ async def resolve_model_info(
     return _resolve_auto(idx, q, prov)
 
 
-async def search_models(query: str, *, limit: int = 20) -> list[ModelInfo]:
+async def search_models(query: str, *, limit: int = 20) -> list[ModelProfile]:
     q = query.strip().lower()
     if limit <= 0 or not q or (idx := await _ensure_index()) is None:
         return []
 
-    def _hits(needle: str) -> list[ModelInfo]:
-        return [info for key, info in idx.bare.items() if needle in key]
+    def _hits(needle: str) -> list[ModelProfile]:
+        return [profile for key, profile in idx.bare.items() if needle in key]
 
     hits = _hits(q)
     if not hits:
         suffixes = (q[i + 1 :] for i, ch in enumerate(q) if not ch.isalnum())
         hits = next((found for s in suffixes if s and (found := _hits(s))), [])
-    hits.sort(key=lambda info: (len(info.model), info.model.lower()))
+    hits.sort(key=lambda profile: (len(profile.model), profile.model.lower()))
     return hits[:limit]
 
 
@@ -96,10 +96,10 @@ _DATE_RE = re.compile(r"(?:^|(?<=[^a-z0-9]))20\d{2}(?:[-_/.]?\d{2}){2}(?=$|[^a-z
 
 @dataclass(frozen=True)
 class _CatalogIndex:
-    bare: dict[str, ModelInfo]
-    qualified: dict[str, ModelInfo]
-    by_tokens: dict[tuple[str, ...], ModelInfo]
-    by_sorted_tokens: dict[tuple[str, ...], ModelInfo]
+    bare: dict[str, ModelProfile]
+    qualified: dict[str, ModelProfile]
+    by_tokens: dict[tuple[str, ...], ModelProfile]
+    by_sorted_tokens: dict[tuple[str, ...], ModelProfile]
     by_nums: dict[tuple[str, ...], tuple[str, ...]]
 
 
@@ -194,7 +194,7 @@ def _load_disk_index(path: Path) -> _CatalogIndex | None:
         return None
 
 
-def _lookup_exact(idx: _CatalogIndex, model: str) -> ModelInfo | None:
+def _lookup_exact(idx: _CatalogIndex, model: str) -> ModelProfile | None:
     key = model.strip().lower()
     if "/" in key:
         prov, rest = key.split("/", 1)
@@ -216,7 +216,7 @@ def _num_sig(tokens: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(t for t in tokens if any(c.isdigit() for c in t))
 
 
-def _resolve_auto(idx: _CatalogIndex, query: str, provider: str) -> ModelInfo | None:
+def _resolve_auto(idx: _CatalogIndex, query: str, provider: str) -> ModelProfile | None:
     candidates = [query]
     if provider:
         candidates.insert(0, f"{provider}/{query}")
@@ -234,7 +234,7 @@ def _resolve_auto(idx: _CatalogIndex, query: str, provider: str) -> ModelInfo | 
         return None
 
     for length in range(len(q_tokens), 0, -1):
-        best_hit: ModelInfo | None = None
+        best_hit: ModelProfile | None = None
         best_chars = -1
         for start in range(len(q_tokens) - length + 1):
             sub = q_tokens[start : start + length]
@@ -269,7 +269,7 @@ def _pos_int(val: Any) -> int | None:
     )
 
 
-def _parse_model_info(model_id: str, data: Mapping[str, Any]) -> ModelInfo:
+def _parse_model_profile(model_id: str, data: Mapping[str, Any]) -> ModelProfile:
     lim = data.get("limit")
     lim_map = lim if isinstance(lim, Mapping) else {}
     ctx = _pos_int(lim_map.get("context"))
@@ -289,7 +289,7 @@ def _parse_model_info(model_id: str, data: Mapping[str, Any]) -> ModelInfo:
         for v in (o.get("values") or ())
         if isinstance(v, str) and v and v != "auto"
     )
-    return ModelInfo(
+    return ModelProfile(
         model=model_id,
         context_window=ctx,
         max_input_tokens=inp if inp and (not ctx or inp < ctx) else None,
@@ -301,8 +301,8 @@ def _parse_model_info(model_id: str, data: Mapping[str, Any]) -> ModelInfo:
 
 
 def _build_index(raw: Mapping[str, Any]) -> _CatalogIndex:
-    bare: dict[str, ModelInfo] = {}
-    qualified: dict[str, ModelInfo] = {}
+    bare: dict[str, ModelProfile] = {}
+    qualified: dict[str, ModelProfile] = {}
     scores: dict[str, tuple[Any, ...]] = {}
     toggles: set[str] = set()
 
@@ -314,7 +314,7 @@ def _build_index(raw: Mapping[str, Any]) -> _CatalogIndex:
         for mid, m in models.items():
             if not isinstance(m, Mapping) or not (key := str(mid).strip().lower()):
                 continue
-            info = _parse_model_info(str(mid), m)
+            info = _parse_model_profile(str(mid), m)
             qualified[f"{pnorm}/{key}"] = info
             if info.reasoning_toggle:
                 toggles.add(key)
@@ -329,8 +329,8 @@ def _build_index(raw: Mapping[str, Any]) -> _CatalogIndex:
             if key not in bare or score > scores[key]:
                 bare[key], scores[key] = info, score
 
-    by_tokens: dict[tuple[str, ...], ModelInfo] = {}
-    by_sorted: dict[tuple[str, ...], ModelInfo] = {}
+    by_tokens: dict[tuple[str, ...], ModelProfile] = {}
+    by_sorted: dict[tuple[str, ...], ModelProfile] = {}
     by_nums: dict[tuple[str, ...], list[str]] = {}
     for key, info in list(bare.items()):
         if key in toggles and info.reasoning and not info.reasoning_toggle:

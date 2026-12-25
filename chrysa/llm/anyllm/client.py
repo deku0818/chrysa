@@ -19,7 +19,7 @@ from chrysa.llm.base import (
     ModelRequest,
     ModelStreamEvent,
 )
-from chrysa.llm.catalog import ModelInfo, resolve_model_info
+from chrysa.llm.catalog import ModelProfile, resolve_model_profile
 from chrysa.types.messages import Message
 
 ApiMode: TypeAlias = Literal["completion", "responses", "messages"]
@@ -55,7 +55,7 @@ class AnyLLMClient(BaseModelClient):
             raise ValueError("catalog_model must not be empty")
         self._explicit_context_window = context_window
         self.catalog_model = catalog_model
-        self.model_info: ModelInfo | None = None
+        self.model_profile: ModelProfile | None = None
         self._catalog_resolved = False
         self._configure_base(context_window=context_window, **options)
 
@@ -118,12 +118,12 @@ class AnyLLMClient(BaseModelClient):
         )
         if self._catalog_resolved or not needs:
             return
-        self.model_info = info = await resolve_model_info(
+        self.model_profile = profile = await resolve_model_profile(
             self.model, provider=self.provider, catalog_model=self.catalog_model
         )
         self._catalog_resolved = True
-        if self._explicit_context_window is None and info is not None:
-            self._set_limits(info.context_window, info.max_input_tokens)
+        if self._explicit_context_window is None and profile is not None:
+            self._set_limits(profile.context_window, profile.max_input_tokens)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         resolved = self.resolve_request(request)
@@ -152,7 +152,7 @@ class AnyLLMClient(BaseModelClient):
             )
         if self.api_mode == "messages":
             catalog_max = (
-                self.model_info and self.model_info.max_tokens
+                self.model_profile and self.model_profile.max_tokens
             ) or DEFAULT_MAX_TOKENS
             default_max = min(catalog_max, max(1, self._context_window - 1))
             return _messages.encode(

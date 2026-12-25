@@ -5,18 +5,21 @@ import asyncio
 import pytest
 
 from chrysa import (
+    DEFAULT_COMPACTOR,
     AgentRunner,
     Ask,
     AssistantMessage,
+    BaseCompactor,
     BaseModelClient,
     CompactedEvent,
     CompactEndEvent,
+    CompactionRecord,
     Compactor,
     CompactStartEvent,
     DurableInteractionChannel,
     HookAddition,
-    HookBlock,
     HookContext,
+    HookDeny,
     HookRegistry,
     ImageBlock,
     InteractionRequest,
@@ -24,6 +27,7 @@ from chrysa import (
     LocalSessionLock,
     MemorySessionStore,
     ModelCompletedEvent,
+    ModelContext,
     ModelRequest,
     NullObserver,
     PromptTooLongError,
@@ -36,6 +40,7 @@ from chrysa import (
     TransientModelError,
     Usage,
     UserMessage,
+    group_tail_units,
     text_content,
     tool,
 )
@@ -606,7 +611,7 @@ async def test_runner_override_and_workspace_persistence() -> None:
     assert rebound.interaction._store is other_store
 
     block_hooks = HookRegistry()
-    block_hooks.register("UserPromptSubmit", lambda ctx: HookBlock("denied"))
+    block_hooks.register("UserPromptSubmit", lambda ctx: HookDeny("denied"))
     blocked_runner = base_runner.override(hooks=block_hooks)
     await blocked_runner.run_to_completion(
         "s-ov", "blocked-turn", context=RunContext(workspace="/ws/must-not-persist")
@@ -653,8 +658,8 @@ async def test_store_session_lock_across_runners_pause_resume_and_compact() -> N
     def danger() -> str:
         return "ran"
 
-    class _AskAuth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+    class _AskPolicy:
+        async def check(self, call: ToolCall, ctx: ToolContext):
             return Ask(InteractionRequest(kind="tool_approval"))
 
     r_pause = AgentRunner(
@@ -666,7 +671,7 @@ async def test_store_session_lock_across_runners_pause_resume_and_compact() -> N
         ),
         store=store,
         tools=[danger],
-        authorizer=_AskAuth(),
+        tool_policy=_AskPolicy(),
         interaction=channel,
     )
     paused = await r_pause.run_to_completion("pause-sid", "go")
@@ -712,29 +717,30 @@ def test_compactor_dual_threshold_and_validation() -> None:
             Compactor(**bad)  # type: ignore[arg-type]
 
     default_cmp = Compactor()
-    assert default_cmp._token_limit(FakeModelClient([], context_window=128_000)) == (
-        104_000
+    assert default_cmp.threshold == 0.7
+    assert default_cmp.token_limit(FakeModelClient([], context_window=128_000)) == (
+        89_600
     )
-    assert default_cmp._token_limit(FakeModelClient([], context_window=200_000)) == (
-        170_000
+    assert default_cmp.token_limit(FakeModelClient([], context_window=200_000)) == (
+        140_000
     )
     assert (
-        default_cmp._token_limit(
-            FakeModelClient([], context_window=200_000, max_tokens=40_000)
+        default_cmp.token_limit(
+            FakeModelClient([], context_window=200_000, max_tokens=70_000)
         )
-        == 160_000
+        == 130_000
     )
-    assert default_cmp._token_limit(FakeModelClient([], context_window=32_000)) == (
+    assert default_cmp.token_limit(FakeModelClient([], context_window=32_000)) == (
         16_000
     )
 
     high_cmp = Compactor(threshold=0.98, reserve_tokens=24_000)
-    assert high_cmp._token_limit(FakeModelClient([], context_window=1_000_000)) == (
+    assert high_cmp.token_limit(FakeModelClient([], context_window=1_000_000)) == (
         976_000
     )
 
     ratio_only = Compactor(threshold=0.8, reserve_tokens=0)
-    assert ratio_only._token_limit(FakeModelClient([], context_window=32_000)) == (
+    assert ratio_only.token_limit(FakeModelClient([], context_window=32_000)) == (
         25_600
     )
 
@@ -881,7 +887,7 @@ async def test_tail_retention_atomic_alignment_ctx_digest_and_manual_modes() -> 
     await runner.run_to_completion("s-128k", "one more question")
     u4_sent = model.requests[6].messages[-1]
     assert "<memory>" not in text_content(u4_sent, include_injected=True)
-    assert u4_sent.meta["ctx_digest"] == carrier.meta["ctx_digest"]
+    assert u4_sent.meta["context_digest"] == carrier.meta["context_digest"]
 
     kept_ev = await runner.compact("s-128k", keep_recent=True)
     assert kept_ev is not None
@@ -971,11 +977,11 @@ async def test_compactor_default_window_max_input_tokens_and_request_sanitizatio
     cmp = Compactor()
     default_model = FakeModelClient([])
     assert default_model.context_window == 200_000
-    assert cmp._token_limit(default_model) == 170_000
+    assert cmp.token_limit(default_model) == 140_000
 
     capped_input_model = FakeModelClient([], context_window=400_000)
     capped_input_model._configure_base(context_window=400_000, max_input_tokens=272_000)
-    assert cmp._token_limit(capped_input_model) == int(272_000 * 0.85)
+    assert cmp.token_limit(capped_input_model) == int(272_000 * 0.7)
 
     store = MemorySessionStore()
     await store.append_messages(
@@ -1008,3 +1014,111 @@ async def test_compactor_default_window_max_input_tokens_and_request_sanitizatio
     assert sent.system_prompt == "keep-prefix"
     assert sent.tool_choice is None
     assert sent.response_format is None
+
+
+async def test_default_compactor_out_of_box_disable_and_template_subclasses() -> None:
+    model_auto = FakeModelClient(
+        [
+            ScriptedTurn(text="a1", usage=Usage(input_tokens=72, output_tokens=5)),
+            ScriptedTurn(text="Auto summary at 70% default."),
+            ScriptedTurn(text="a2"),
+        ],
+        context_window=100,
+    )
+    runner_auto = AgentRunner(model=model_auto)
+    assert runner_auto.compactor is DEFAULT_COMPACTOR
+    await runner_auto.run_to_completion("s-auto", "u1")
+    res_auto = await runner_auto.run_to_completion("s-auto", "u2")
+    assert any(isinstance(e, CompactedEvent) for e in res_auto.events)
+    assert "Auto summary at 70% default." in text_content(
+        model_auto.requests[-1].messages[0], include_injected=True
+    )
+
+    disabled = runner_auto.override(
+        model=FakeModelClient([ScriptedTurn(error=PromptTooLongError("overflow"))]),
+        compactor=None,
+    )
+    assert disabled.compactor is None
+    assert await disabled.compact("s-auto") is None
+    with pytest.raises(PromptTooLongError):
+        await disabled.run_to_completion("s-no-cmp", "u1")
+
+    with pytest.raises(AttributeError):
+        DEFAULT_COMPACTOR.threshold = 0.5  # type: ignore[misc]
+
+    class _PrefixedCompactor(Compactor):
+        async def complete_summary(
+            self,
+            messages,
+            *,
+            model: BaseModelClient,
+            base_request: ModelRequest,
+        ) -> AssistantMessage:
+            reply = await super().complete_summary(
+                messages, model=model, base_request=base_request
+            )
+            return AssistantMessage.from_content(
+                f"[CUSTOM] {text_content(reply)}", usage=reply.usage
+            )
+
+    m_sub = FakeModelClient(
+        [
+            ScriptedTurn(text="r1", usage=Usage(input_tokens=75, output_tokens=5)),
+            ScriptedTurn(text="core digest"),
+            ScriptedTurn(text="r2"),
+        ],
+        context_window=100,
+    )
+    r_sub = AgentRunner(model=m_sub, compactor=_PrefixedCompactor(keep_recent_tokens=0))
+    await r_sub.run_to_completion("s-sub", "u1")
+    await r_sub.run_to_completion("s-sub", "u2")
+    assert "[CUSTOM] core digest" in text_content(
+        m_sub.requests[-1].messages[0], include_injected=True
+    )
+
+    class _UnitCountCompactor(BaseCompactor):
+        def should_compact(
+            self,
+            context: ModelContext,
+            *,
+            model: BaseModelClient,
+            pending=(),
+            force: bool = False,
+        ) -> bool:
+            return bool(context.tail) and (
+                force or len(group_tail_units(context.tail)) >= 2
+            )
+
+        async def compact(
+            self,
+            context: ModelContext,
+            *,
+            model: BaseModelClient,
+            base_request: ModelRequest,
+            force: bool = False,
+            keep_recent: bool = True,
+        ) -> CompactionRecord | None:
+            units = group_tail_units(context.tail)
+            if not units:
+                return None
+            cut = units[:-1] if keep_recent and len(units) > 1 else units
+            last_seq = cut[-1][-1].seq
+            return self.build_record(
+                context.tail, last_seq, f"archived-units={len(cut)}"
+            )
+
+    m_base = FakeModelClient(
+        [
+            ScriptedTurn(text="t1", usage=Usage(input_tokens=10, output_tokens=5)),
+            ScriptedTurn(text="t2", usage=Usage(input_tokens=40, output_tokens=5)),
+            ScriptedTurn(text="t3", usage=Usage(input_tokens=15, output_tokens=5)),
+        ]
+    )
+    r_base = AgentRunner(model=m_base, compactor=_UnitCountCompactor())
+    await r_base.run_to_completion("s-base-cmp", "q1")
+    await r_base.run_to_completion("s-base-cmp", "q2")
+    r3 = await r_base.run_to_completion("s-base-cmp", "q3")
+    assert any(isinstance(e, CompactedEvent) for e in r3.events)
+    carrier_msg = m_base.requests[-1].messages[0]
+    assert "archived-units=1" in text_content(carrier_msg, include_injected=True)
+    assert len(carrier_msg.meta["pre_compact_usage_ids"]) == 1

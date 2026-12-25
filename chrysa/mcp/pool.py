@@ -26,12 +26,12 @@ class MCPPool:
         self,
         servers: Sequence[MCPServerConfig] = (),
         *,
-        tool_arg_mappings: Mapping[str, set[str]] | None = None,
+        tool_argument_mappings: Mapping[str, set[str]] | None = None,
         errlog: TextIO | None = None,
     ) -> None:
         self._configs: dict[str, MCPServerConfig] = {}
         self._sessions: dict[str, MCPSession] = {}
-        self._tool_arg_mappings = dict(tool_arg_mappings or {})
+        self._tool_argument_mappings = dict(tool_argument_mappings or {})
         self._errlog = errlog
         for cfg in servers:
             self.add(cfg)
@@ -95,7 +95,7 @@ class MCPPool:
         args: dict[str, Any],
         ctx: ToolContext,
     ) -> ToolResult:
-        effective_args = self._inject_tool_args(config.name, tool_name, args, ctx)
+        effective_args = self._inject_tool_arguments(config.name, tool_name, args, ctx)
         async with self._session(config) as session:
             try:
                 return await session.call_tool(tool_name, effective_args)
@@ -105,7 +105,7 @@ class MCPPool:
                 await session.aclose()
                 return await session.call_tool(tool_name, effective_args)
 
-    def _inject_tool_args(
+    def _inject_tool_arguments(
         self,
         server_name: str,
         tool_name: str,
@@ -114,9 +114,10 @@ class MCPPool:
     ) -> dict[str, Any]:
         namespaced = f"mcp__{server_name}__{tool_name}"
         injected = {
-            param: ctx.tool_args[param]
-            for param, tools in self._tool_arg_mappings.items()
-            if (tool_name in tools or namespaced in tools) and param in ctx.tool_args
+            param: ctx.tool_arguments[param]
+            for param, tools in self._tool_argument_mappings.items()
+            if (tool_name in tools or namespaced in tools)
+            and param in ctx.tool_arguments
         }
         return {**args, **injected}
 

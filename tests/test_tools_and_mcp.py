@@ -16,6 +16,9 @@ from mcp.types import CONNECTION_CLOSED, ErrorData
 from pydantic import BaseModel, Field
 
 from chrysa import (
+    DEFAULT_TOOL_OFFLOADER,
+    AgentRunner,
+    BaseToolOffloader,
     FileOffloadWriter,
     HttpServer,
     ImageBlock,
@@ -23,13 +26,17 @@ from chrysa import (
     OffloadContext,
     StdioServer,
     TextBlock,
+    ToolCall,
     ToolContext,
     ToolOffloader,
     ToolRegistry,
     ToolResult,
+    ToolResultMessage,
+    text_content,
     tool,
 )
 from chrysa.mcp import convert_mcp_result
+from chrysa.testing import FakeModelClient, ScriptedTurn
 
 
 async def test_tool_decorator_with_future_annotations_and_context() -> None:
@@ -132,7 +139,7 @@ async def test_tool_offloader_writers_fallback_and_batch_budget(
         workspace="/y-codespaces/chrysa",
     )
     payload = "\n".join(f"日志行-{i}-你好世界" for i in range(30))
-    out = await default_offloader.offload(ToolResult.text(payload), ctx=ctx_ws)
+    out = await default_offloader.offload(ToolResult.text(payload), context=ctx_ws)
     assert out.meta["offloaded"] is True
     expected_file = (
         tmp_path / "-y-codespaces-chrysa" / "offload" / "sess-1" / "bash_call_9.txt"
@@ -146,7 +153,9 @@ async def test_tool_offloader_writers_fallback_and_batch_budget(
 
     trailing_blank_out = await default_offloader.offload(
         ToolResult.text("\n\n" + "H" * 80 + "\n" + "T" * 80 + "\n\n"),
-        ctx=OffloadContext(tool_name="bash", tool_call_id="c_blank", session_id="s1"),
+        context=OffloadContext(
+            tool_name="bash", tool_call_id="c_blank", session_id="s1"
+        ),
     )
     trailing_text = trailing_blank_out.content[0].text  # type: ignore[union-attr]
     assert "HHHH" in trailing_text and "TTTT" in trailing_text
@@ -159,7 +168,7 @@ async def test_tool_offloader_writers_fallback_and_batch_budget(
     )
     mapped_out = await mapped.offload(
         ToolResult.text("Z" * 300),
-        ctx=OffloadContext(tool_name="rg", tool_call_id="c2", session_id="s2"),
+        context=OffloadContext(tool_name="rg", tool_call_id="c2", session_id="s2"),
     )
     assert mapped_out.meta["offloaded_path"] == "/sandbox/offload/s2/rg_c2.txt"
     assert (mapped_root / "s2" / "rg_c2.txt").read_text(encoding="utf-8") == "Z" * 300
@@ -168,19 +177,19 @@ async def test_tool_offloader_writers_fallback_and_batch_budget(
 
     async def remote_writer(content: str, ctx: OffloadContext) -> str:
         remote_calls.append(
-            (ctx.session_id, ctx.workspace, ctx.tool_args["user_id"], content)
+            (ctx.session_id, ctx.workspace, ctx.tool_arguments["user_id"], content)
         )
         return f"/tmp/remote/{ctx.tool_name}-{ctx.tool_call_id}.txt"
 
     remote = ToolOffloader(max_bytes=80, preview_bytes=30, writer=remote_writer)
     remote_out = await remote.offload(
         ToolResult.text("R" * 200),
-        ctx=OffloadContext(
+        context=OffloadContext(
             tool_name="bash",
             tool_call_id="r1",
             session_id="s-rem",
             workspace="/workspace",
-            tool_args={"user_id": "u_42"},
+            tool_arguments={"user_id": "u_42"},
         ),
     )
     assert remote_calls == [("s-rem", "/workspace", "u_42", "R" * 200)]
@@ -211,16 +220,124 @@ async def test_tool_offloader_writers_fallback_and_batch_budget(
         round_max_bytes=2000,
         preview_bytes=200,
         writer=tmp_path / "batch_offload",
+        min_result_bytes=512,
     )
     batch = [
         (OffloadContext("t1", "c1", session_id="sb"), ToolResult.text("a" * 3000)),
         (OffloadContext("t2", "c2", session_id="sb"), ToolResult.text("b" * 3000)),
         (OffloadContext("t3", "c3", session_id="sb"), ToolResult.text("tiny")),
     ]
-    shrunk = await batch_offloader.offload_batch(batch, min_bytes=512)
+    shrunk = await batch_offloader.offload_batch(batch)
     assert shrunk[0].meta.get("offloaded") is True
     assert shrunk[1].meta.get("offloaded") is True
     assert shrunk[2].meta.get("offloaded") is None
+
+
+async def test_base_tool_offloader_and_template_subclasses(tmp_path: Path) -> None:
+    class _JsonExtWriter(FileOffloadWriter):
+        def resolve_target(self, context: OffloadContext) -> tuple[Path, str]:
+            host_path, _ = super().resolve_target(context)
+            json_path = host_path.with_suffix(".json")
+            return json_path, str(json_path)
+
+    with pytest.raises(AttributeError):
+        DEFAULT_TOOL_OFFLOADER.max_bytes = 10  # type: ignore[misc]
+
+    class _PerToolOffloader(ToolOffloader):
+        def resolve_limit(
+            self,
+            result: ToolResult,
+            *,
+            context: OffloadContext,
+            max_bytes: int | None = None,
+        ) -> int | None:
+            if context.tool_name == "keep_raw":
+                return None
+            base = super().resolve_limit(result, context=context, max_bytes=max_bytes)
+            return (
+                min(base, 50)
+                if base is not None and context.tool_name == "tight_cap"
+                else base
+            )
+
+        def format_offloaded(
+            self,
+            full_text: str,
+            *,
+            total_bytes: int,
+            limit_bytes: int,
+            preview_bytes: int,
+            path: str,
+            context: OffloadContext,
+        ) -> str:
+            return f"[{context.tool_name} -> {path} ({total_bytes}B/{limit_bytes}B)]"
+
+    per_tool = _PerToolOffloader(
+        max_bytes=500, preview_bytes=40, writer=_JsonExtWriter(tmp_path)
+    )
+    batch_res = await per_tool.offload_batch(
+        [
+            (
+                OffloadContext("keep_raw", "c1", session_id="s1"),
+                ToolResult.text("K" * 800),
+            ),
+            (
+                OffloadContext("tight_cap", "c2", session_id="s1"),
+                ToolResult.text("T" * 80),
+            ),
+        ]
+    )
+    assert batch_res[0].meta.get("offloaded") is None
+    assert batch_res[1].meta.get("offloaded") is True
+    assert str(batch_res[1].meta["offloaded_path"]).endswith(".json")
+    assert batch_res[1].content[0].text.endswith("(80B/50B)]")  # type: ignore[union-attr]
+
+    async def _fail(content: str, ctx: OffloadContext) -> str:
+        raise OSError("ro")
+
+    trunc_res = await _PerToolOffloader(max_bytes=500, writer=_fail).offload(
+        ToolResult.text("T" * 180), context=OffloadContext("tight_cap", "c3")
+    )
+    assert "limit 50 bytes]" in trunc_res.content[0].text  # type: ignore[union-attr]
+
+    class _MemoryStoreOffloader(BaseToolOffloader):
+        def __init__(self) -> None:
+            self.blobs: dict[str, str] = {}
+
+        async def offload(
+            self,
+            result: ToolResult,
+            *,
+            context: OffloadContext | None = None,
+            max_bytes: int | None = None,
+        ) -> ToolResult:
+            raw = "".join(b.text for b in result.content if isinstance(b, TextBlock))
+            if len(raw) <= 20:
+                return result
+            key = f"mem://{context.tool_call_id if context else 'x'}"
+            self.blobs[key] = raw
+            return ToolResult.text(f"stored:{key}", meta={"offloaded": True})
+
+    @tool
+    def dump() -> str:
+        return "X" * 100
+
+    custom_off = _MemoryStoreOffloader()
+    runner = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(tool_calls=(ToolCall(id="m1", name="dump"),)),
+                ScriptedTurn(text="done"),
+            ]
+        ),
+        tools=[dump],
+        offloader=custom_off,
+    )
+    await runner.run_to_completion("s-mem-off", "dump it")
+    assert custom_off.blobs == {"mem://m1": "X" * 100}
+    msgs = [s.message for s in await runner.store.get_messages("s-mem-off")]
+    tool_msg = next(m for m in msgs if isinstance(m, ToolResultMessage))
+    assert text_content(tool_msg) == "stored:mem://m1"
 
 
 async def test_mcp_conversion_and_pool_reconnect() -> None:
@@ -271,7 +388,7 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
             self.closed += 1
 
     cfg = StdioServer(name="srv", command="fake-cmd")
-    pool = MCPPool([cfg], tool_arg_mappings={"tenant": {"search"}})
+    pool = MCPPool([cfg], tool_argument_mappings={"tenant": {"search"}})
     fake_session = _FlakySession()
     pool._sessions["srv"] = fake_session  # type: ignore[assignment]
 
@@ -280,7 +397,7 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
     assert [t.name for t in await pool.load(cfg)] == ["search"]
 
     res = await tools[0].execute(
-        {"q": "chrysa"}, ToolContext(tool_args={"tenant": "acme"})
+        {"q": "chrysa"}, ToolContext(tool_arguments={"tenant": "acme"})
     )
     assert res.content == (TextBlock("found:chrysa:acme"),)
     assert fake_session.closed == 1
@@ -292,7 +409,7 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
         HttpServer(name="bad", url="https://mcp.test", timeout=-5.0)
 
 
-async def test_tool_args_schema_instantiates_nested_pydantic_models() -> None:
+async def test_tool_schema_instantiates_nested_pydantic_models() -> None:
     class _Item(BaseModel):
         label: str
         count: int = 1
@@ -300,7 +417,7 @@ async def test_tool_args_schema_instantiates_nested_pydantic_models() -> None:
     class _BatchInput(BaseModel):
         items: list[_Item]
 
-    @tool(args_schema=_BatchInput)
+    @tool(schema=_BatchInput)
     async def batch(items: list[_Item]) -> str:
         assert all(isinstance(it, _Item) for it in items)
         return ",".join(f"{it.label}:{it.count}" for it in items)

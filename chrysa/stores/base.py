@@ -453,8 +453,8 @@ def encode_record(codec: PayloadCodec, value: Any) -> bytes:
     return codec.encode(to_data(value))
 
 
-def decode_record(codec: PayloadCodec, tp: type[T], raw: bytes) -> T:
-    return from_data(tp, codec.decode(raw))
+def decode_record(codec: PayloadCodec, target_type: type[T], raw: bytes) -> T:
+    return from_data(target_type, codec.decode(raw))
 
 
 def _validate_history_args(

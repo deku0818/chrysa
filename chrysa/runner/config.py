@@ -62,7 +62,7 @@ class RunnerConfig:
 @dataclass(frozen=True)
 class RunContext:
     workspace: str | Path | None = None
-    tool_args: dict[str, Any] = field(default_factory=dict)
+    tool_arguments: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     inbox: Inbox | None = None
     drain_token: DrainToken | None = None

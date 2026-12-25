@@ -12,8 +12,8 @@ def to_data(value: Any) -> Any:
     return _adapter(type(value)).dump_python(value, mode="json")
 
 
-def from_data(tp: type[T], data: Any) -> T:
-    return _adapter(tp).validate_python(data)
+def from_data(target_type: type[T], data: Any) -> T:
+    return _adapter(target_type).validate_python(data)
 
 
 @cache

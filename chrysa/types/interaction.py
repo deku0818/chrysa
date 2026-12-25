@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
-InteractionStage: TypeAlias = Literal["authorize", "tool"]
+InteractionStage: TypeAlias = Literal["approval", "tool"]
 
 APPROVE_DECISIONS = frozenset({"approve", "allow"})
 

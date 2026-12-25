@@ -3,15 +3,20 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from chrysa import (
+    DEFAULT_TOOL_POLICY,
     AgentRunner,
     Allow,
+    AllowAllPolicy,
     Ask,
+    BaseToolPolicy,
     Deny,
     DurableInteractionChannel,
     HookAddition,
-    HookBlock,
     HookContext,
+    HookDeny,
     HookRegistry,
     InteractionRequest,
     InteractionRequestedEvent,
@@ -21,6 +26,8 @@ from chrysa import (
     NullObserver,
     PauseSignal,
     PendingInteraction,
+    PolicyDecision,
+    RulePolicy,
     RunContext,
     RunnerConfig,
     RunPausedEvent,
@@ -52,8 +59,8 @@ async def test_parallel_tools_allowed_does_not_wait_for_ask_and_preserves_order(
     async def risky_run(cmd: str) -> str:
         return f"ran:{cmd}"
 
-    class _Authorizer:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+    class _Policy:
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.name == "risky_run":
                 return Ask(
                     InteractionRequest(
@@ -78,7 +85,7 @@ async def test_parallel_tools_allowed_does_not_wait_for_ask_and_preserves_order(
         model=model,
         store=store,
         tools=[fast_read, risky_run],
-        authorizer=_Authorizer(),
+        tool_policy=_Policy(),
         interaction=channel,
     )
 
@@ -117,8 +124,8 @@ async def test_durable_pause_and_resume_across_approval_and_ask(tmp_path: Path) 
                 return ""
             return str(reply.data.get("answer", ""))
 
-        class _Auth:
-            async def authorize(self, call: ToolCall, ctx: ToolContext):
+        class _Policy:
+            async def check(self, call: ToolCall, ctx: ToolContext):
                 if call.name == "deploy":
                     return Ask(
                         InteractionRequest(
@@ -149,13 +156,13 @@ async def test_durable_pause_and_resume_across_approval_and_ask(tmp_path: Path) 
             model=model,
             store=store,
             tools=[deploy, ask_user],
-            authorizer=_Auth(),
+            tool_policy=_Policy(),
             interaction=channel,
         )
 
         r1 = await runner.run_to_completion("t-dur", "deploy prod")
         assert r1.paused is not None
-        assert r1.paused.stage == "authorize"
+        assert r1.paused.stage == "approval"
         assert r1.paused.request.kind == "deploy_approval"
         assert len(await store.list_pending("t-dur")) == 1
 
@@ -205,7 +212,7 @@ async def test_durable_multi_pending_batch_resume(tmp_path: Path) -> None:
             return f"acted:{tag}"
 
         class _AskAll:
-            async def authorize(self, call: ToolCall, ctx: ToolContext):
+            async def check(self, call: ToolCall, ctx: ToolContext):
                 return Ask(
                     InteractionRequest(
                         kind="tool_approval", payload={"tag": call.arguments["tag"]}
@@ -227,7 +234,7 @@ async def test_durable_multi_pending_batch_resume(tmp_path: Path) -> None:
             model=model,
             store=store,
             tools=[act],
-            authorizer=_AskAll(),
+            tool_policy=_AskAll(),
             interaction=channel,
         )
 
@@ -289,7 +296,7 @@ async def test_hooks_stop_pullback_pretool_deny_and_submit_block() -> None:
 
     hooks.register("Stop", stop_hook)
     hooks.register(
-        "PreToolUse", lambda ctx: HookBlock(reason="forbidden"), matcher="secret_tool"
+        "PreToolUse", lambda ctx: HookDeny(reason="forbidden"), matcher="secret_tool"
     )
 
     @tool
@@ -312,7 +319,7 @@ async def test_hooks_stop_pullback_pretool_deny_and_submit_block() -> None:
     assert "Please double check your answer." in stop_injected
 
     block_hooks = HookRegistry()
-    block_hooks.register("UserPromptSubmit", lambda ctx: HookBlock(reason="blocked"))
+    block_hooks.register("UserPromptSubmit", lambda ctx: HookDeny(reason="blocked"))
     model_unused = FakeModelClient([])
     runner_b = AgentRunner(model=model_unused, hooks=block_hooks)
     res_b = await runner_b.run_to_completion("t-blk", "nope")
@@ -320,7 +327,7 @@ async def test_hooks_stop_pullback_pretool_deny_and_submit_block() -> None:
     assert len(model_unused.requests) == 0
 
 
-async def test_deny_authorizer_skips_execution() -> None:
+async def test_deny_policy_skips_execution() -> None:
     called = False
 
     @tool
@@ -330,7 +337,7 @@ async def test_deny_authorizer_skips_execution() -> None:
         return "boom"
 
     class _DenyAll:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+        async def check(self, call: ToolCall, ctx: ToolContext):
             return Deny("policy rejected")
 
     model = FakeModelClient(
@@ -339,7 +346,7 @@ async def test_deny_authorizer_skips_execution() -> None:
             ScriptedTurn(text="understood"),
         ]
     )
-    runner = AgentRunner(model=model, tools=[danger], authorizer=_DenyAll())
+    runner = AgentRunner(model=model, tools=[danger], tool_policy=_DenyAll())
     res = await runner.run_to_completion("t-deny", "do it")
     assert called is False
     assert res.assistant_message is not None
@@ -419,8 +426,8 @@ async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
         executed.append("guarded")
         return "guarded-ok"
 
-    class _Auth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+    class _Policy:
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.name == "guarded_tool":
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
@@ -434,7 +441,7 @@ async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
             ScriptedTurn(text="should not run"),
         ]
     )
-    r1 = AgentRunner(m1, tools=[guarded_tool], authorizer=_Auth(), interaction=ch1)
+    r1 = AgentRunner(m1, tools=[guarded_tool], tool_policy=_Policy(), interaction=ch1)
     evs1: list[object] = []
     async for ev in r1.run("t-rej-only", "run guarded"):
         evs1.append(ev)
@@ -462,7 +469,7 @@ async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
         ]
     )
     r2 = AgentRunner(
-        m2, tools=[guarded_tool, safe_tool], authorizer=_Auth(), interaction=ch2
+        m2, tools=[guarded_tool, safe_tool], tool_policy=_Policy(), interaction=ch2
     )
     evs2: list[object] = []
     async for ev in r2.run("t-rej-mixed", "run both"):
@@ -508,8 +515,8 @@ async def test_inprocess_cancel_all_stops_mixed_and_tool_stage() -> None:
         )
         return "" if isinstance(reply, PauseSignal) else reply.decision
 
-    class _Auth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+    class _Policy3:
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.name == "guarded_tool":
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
@@ -527,7 +534,7 @@ async def test_inprocess_cancel_all_stops_mixed_and_tool_stage() -> None:
         ]
     )
     r3 = AgentRunner(
-        m3, tools=[guarded_tool, safe_tool], authorizer=_Auth(), interaction=ch3
+        m3, tools=[guarded_tool, safe_tool], tool_policy=_Policy3(), interaction=ch3
     )
     evs3: list[object] = []
     async for ev in r3.run("t-stop-mixed", "run both"):
@@ -573,7 +580,7 @@ async def test_durable_resume_stop_clears_pending_and_fills_dangling() -> None:
         return str(x)
 
     class _AskAll:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+        async def check(self, call: ToolCall, ctx: ToolContext):
             return Ask(
                 InteractionRequest(kind="tool_approval", payload={"id": call.id})
             )
@@ -593,7 +600,7 @@ async def test_durable_resume_stop_clears_pending_and_fills_dangling() -> None:
         model=model,
         store=store,
         tools=[op],
-        authorizer=_AskAll(),
+        tool_policy=_AskAll(),
         interaction=channel,
     )
     r1 = await runner.run_to_completion("t-dur-stop", "run ops")
@@ -637,22 +644,7 @@ async def test_batch_tool_approvals_merges_and_applies_per_call_decisions() -> N
         executed.append(f"read:{path}")
         return f"content:{path}"
 
-    class _Auth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
-            if call.name == "safe_read":
-                return Allow()
-            return Ask(
-                InteractionRequest(
-                    kind="tool_approval",
-                    payload={
-                        "type": "tool_approval",
-                        "tool_calls": [
-                            {"id": call.id, "name": call.name, "args": call.arguments}
-                        ],
-                    },
-                )
-            )
-
+    policy = RulePolicy(allow="safe_read", default="ask")
     channel = LocalInteractionChannel()
     model = FakeModelClient(
         [
@@ -669,7 +661,7 @@ async def test_batch_tool_approvals_merges_and_applies_per_call_decisions() -> N
     runner = AgentRunner(
         model=model,
         tools=[run_cmd, safe_read],
-        authorizer=_Auth(),
+        tool_policy=policy,
         interaction=channel,
         config=RunnerConfig(batch_tool_approvals=True),
     )
@@ -718,8 +710,8 @@ async def test_durable_batch_tool_approvals_resume_partial_and_all_rejected(
         executed.append(f"read:{path}")
         return f"content:{path}"
 
-    class _Auth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+    class _PolicyDur:
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.name == "safe_read":
                 return Allow()
             return Ask(InteractionRequest(kind="tool_approval"))
@@ -741,7 +733,7 @@ async def test_durable_batch_tool_approvals_resume_partial_and_all_rejected(
             model=m_partial,
             store=store,
             tools=[run_cmd, safe_read],
-            authorizer=_Auth(),
+            tool_policy=_PolicyDur(),
             interaction="durable",
             config=RunnerConfig(batch_tool_approvals=True),
         )
@@ -861,7 +853,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
     assert len(started_order) == 6
 
     class _AskFirst:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
+        async def check(self, call: ToolCall, ctx: ToolContext):
             if call.arguments.get("tag") == "needs_approval":
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
@@ -881,7 +873,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
             ]
         ),
         tools=[work],
-        authorizer=_AskFirst(),
+        tool_policy=_AskFirst(),
         interaction=channel,
         config=RunnerConfig(max_tool_concurrency=1),
     )
@@ -899,9 +891,9 @@ async def test_resume_restores_persisted_workspace_into_tool_context() -> None:
     seen: list[tuple[str, str, str]] = []
     store = MemorySessionStore()
 
-    class _Auth:
-        async def authorize(self, call: ToolCall, ctx: ToolContext):
-            seen.append(("auth", ctx.workspace, ctx.temp_dir("tasks").name))
+    class _PolicyWs:
+        async def check(self, call: ToolCall, ctx: ToolContext):
+            seen.append(("policy", ctx.workspace, ctx.temp_dir("tasks").name))
             return Ask(InteractionRequest(kind="tool_approval"))
 
     @tool
@@ -922,7 +914,7 @@ async def test_resume_restores_persisted_workspace_into_tool_context() -> None:
         ),
         store=store,
         tools=[bash],
-        authorizer=_Auth(),
+        tool_policy=_PolicyWs(),
         interaction="durable",
     )
     paused = await runner.run_to_completion(
@@ -941,6 +933,75 @@ async def test_resume_restores_persisted_workspace_into_tool_context() -> None:
         resumed.assistant_message and text_content(resumed.assistant_message) == "done"
     )
     assert seen == [
-        ("auth", "/repos/demo", "tasks"),
+        ("policy", "/repos/demo", "tasks"),
         ("tool", "/repos/demo", "-repos-demo"),
     ]
+
+
+async def test_rule_policy_precedence_glob_subclass_and_override_reset() -> None:
+    with pytest.raises(ValueError):
+        RulePolicy(default="invalid")  # type: ignore[arg-type]
+
+    class _SafeShellPolicy(RulePolicy):
+        def deny_reason(self, call: ToolCall, context: ToolContext) -> str:
+            return f"Blocked by rule: {call.name}"
+
+        async def check(self, call: ToolCall, context: ToolContext) -> PolicyDecision:
+            if call.name == "bash" and "rm -rf" in str(call.arguments.get("cmd", "")):
+                return Deny("Dangerous rm -rf blocked")
+            return await super().check(call, context)
+
+    policy = _SafeShellPolicy(
+        allow=("read_*", "grep"),
+        ask=("read_env*",),
+        deny=("read_env_secret", "drop_*"),
+        default="ask",
+    )
+    ctx = ToolContext(session_id="s1", workspace="/app")
+    assert await policy.check(ToolCall(id="1", name="read_file"), ctx) == Allow()
+    ask_env = await policy.check(ToolCall(id="2", name="read_env_local"), ctx)
+    assert isinstance(ask_env, Ask) and ask_env.request.kind == "tool_approval"
+    assert await policy.check(ToolCall(id="3", name="read_env_secret"), ctx) == Deny(
+        "Blocked by rule: read_env_secret"
+    )
+    assert await policy.check(
+        ToolCall(id="4", name="bash", arguments={"cmd": "rm -rf /"}), ctx
+    ) == Deny("Dangerous rm -rf blocked")
+    ask_bash = await policy.check(
+        ToolCall(id="5", name="bash", arguments={"cmd": "ls"}), ctx
+    )
+    assert isinstance(ask_bash, Ask)
+    assert ask_bash.request.payload == {
+        "tool_calls": [{"id": "5", "name": "bash", "arguments": {"cmd": "ls"}}]
+    }
+    with pytest.raises(AttributeError):
+        policy.default = "allow"  # type: ignore[misc]
+
+    class _CustomBasePolicy(BaseToolPolicy):
+        async def check(self, call: ToolCall, context: ToolContext) -> PolicyDecision:
+            return Deny(self.deny_reason(call, context))
+
+    @tool
+    def ping() -> str:
+        return "pong"
+
+    strict_runner = AgentRunner(
+        model=FakeModelClient([ScriptedTurn(text="ok")]),
+        tools=[ping],
+        tool_policy=_CustomBasePolicy(),
+    )
+    reset_runner = strict_runner.override(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(tool_calls=(ToolCall(id="p1", name="ping"),)),
+                ScriptedTurn(text="allowed after reset"),
+            ]
+        ),
+        tool_policy=None,
+    )
+    assert reset_runner.tool_policy is DEFAULT_TOOL_POLICY
+    assert isinstance(reset_runner.tool_policy, AllowAllPolicy)
+    res = await reset_runner.run_to_completion("s-pol-reset", "ping")
+    assert res.assistant_message and text_content(res.assistant_message) == (
+        "allowed after reset"
+    )

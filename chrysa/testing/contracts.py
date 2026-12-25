@@ -703,7 +703,7 @@ def _make_pending(
     interaction_id: str,
     tool_call_id: str,
     *,
-    stage: InteractionStage = "authorize",
+    stage: InteractionStage = "approval",
     created_at: float = 1000.0,
 ) -> PendingInteraction:
     return PendingInteraction(
