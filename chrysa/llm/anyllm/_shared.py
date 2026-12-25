@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeAlias
 
 import httpx
 from any_llm import AnyLLM
@@ -33,7 +33,7 @@ from chrysa.llm.base import (
 )
 from chrysa.types.messages import DocumentBlock, ImageBlock, Message, ToolSpec, Usage
 
-WireMessages = list[dict[str, Any]]
+WireMessages: TypeAlias = list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -237,8 +237,8 @@ def extract_sources(items: Any) -> tuple[dict[str, str], ...]:
     return tuple(sources)
 
 
-def _field(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+def str_attr(obj: Any, attr: str, default: str = "") -> str:
+    return str(getattr(obj, attr, None) or default)
 
 
 def request_options(request: ModelRequest) -> dict[str, Any]:
@@ -270,6 +270,10 @@ _RETRY_HEADERS = (
     ("retry-after-ms", 0.001),
     ("Retry-After-Ms", 0.001),
 )
+
+
+def _field(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
 def _first_int(obj: Any, *attrs: str) -> int:

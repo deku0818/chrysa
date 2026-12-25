@@ -39,7 +39,7 @@ class HookBlock:
 
 
 @dataclass(frozen=True)
-class HookAdditionalContext:
+class HookAddition:
     text: str
     tag: str | None = REMINDER_TAG
     key: str | None = None
@@ -49,4 +49,4 @@ class HookAdditionalContext:
         return render_tagged(self.tag, self.text)
 
 
-HookResult: TypeAlias = HookBlock | HookAdditionalContext | None
+HookResult: TypeAlias = HookBlock | HookAddition | None

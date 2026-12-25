@@ -12,19 +12,17 @@ from chrysa.stores.base import (
     CompactionRecord,
     SessionRecord,
 )
-from chrysa.types.events import TextDeltaEvent
-from chrysa.types.interaction import (
-    InteractionRequest,
-    InteractionStage,
-    PendingInteraction,
-)
-from chrysa.types.messages import (
+from chrysa.types import (
     AssistantMessage,
     DocumentBlock,
     ImageBlock,
+    InteractionRequest,
+    InteractionStage,
+    PendingInteraction,
     ServerToolResultBlock,
     ServerToolUseBlock,
     TextBlock,
+    TextDeltaEvent,
     ThinkingBlock,
     ToolCall,
     ToolResultMessage,

@@ -1,31 +1,31 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, TypeAlias, assert_never
 
 from chrysa.hooks.schema import HookBlock
 from chrysa.interaction.base import Allow, Ask, Deny, InteractionChannel
-from chrysa.tools.base import Tool, ToolContext, ToolResult
-from chrysa.types.events import (
-    InteractionRequestedEvent,
-    InteractionResolvedEvent,
-    RuntimeEvent,
-    ToolCallStartEvent,
-)
-from chrysa.types.interaction import (
+from chrysa.tools.base import InteractionRequester, Tool, ToolContext, ToolResult
+from chrysa.types import (
     APPROVE_DECISIONS,
     InteractionRequest,
+    InteractionRequestedEvent,
+    InteractionResolvedEvent,
     InteractionResponse,
+    Message,
     PauseSignal,
     PendingInteraction,
+    RuntimeEvent,
+    ToolCall,
+    ToolCallStartEvent,
+    ToolResultMessage,
 )
-from chrysa.types.messages import Message, ToolCall, ToolResultMessage
 
 if TYPE_CHECKING:
-    from chrysa.runner.engine import _SessionTurn
+    from chrysa.runner._turn import SessionTurn
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class ToolOutcome:
     rejected_by_user: bool = False
 
 
-CallOutcome = ToolOutcome | PauseSignal
+CallOutcome: TypeAlias = ToolOutcome | PauseSignal
 
 
 @dataclass
@@ -44,7 +44,7 @@ class ToolBatchExecution:
     """Executes one assistant turn's tool calls concurrently while streaming
     intermediate lifecycle and interaction events onto ``queue``."""
 
-    turn: _SessionTurn
+    turn: SessionTurn
     history: tuple[Message, ...]
     tool_map: dict[str, Tool]
     queue: asyncio.Queue[RuntimeEvent | None] = field(default_factory=asyncio.Queue)
@@ -247,13 +247,13 @@ class ToolBatchExecution:
 
             runner = self.turn.runner
             channel = runner.interaction
-            pauses: list[PauseSignal] = []
+            pause: PauseSignal | None = None
             stopped = False
 
             async def request_interaction(
                 req: InteractionRequest,
             ) -> InteractionResponse | PauseSignal:
-                nonlocal stopped
+                nonlocal pause, stopped
                 assert channel is not None
                 reply = await self._request_interaction(
                     channel,
@@ -262,7 +262,7 @@ class ToolBatchExecution:
                     ),
                 )
                 if isinstance(reply, PauseSignal):
-                    pauses.append(reply)
+                    pause = pause or reply
                 elif reply.stop:
                     stopped = True
                 return reply
@@ -274,19 +274,12 @@ class ToolBatchExecution:
                     call, request_interaction if channel is not None else None
                 ),
             )
-            return (
-                pauses[0]
-                if pauses
-                else ToolOutcome(result, executed=True, stop=stopped)
-            )
+            return pause or ToolOutcome(result, executed=True, stop=stopped)
 
     def _build_tool_ctx(
         self,
         call: ToolCall,
-        request_interaction: Callable[
-            [InteractionRequest], Awaitable[InteractionResponse | PauseSignal]
-        ]
-        | None = None,
+        request_interaction: InteractionRequester | None = None,
     ) -> ToolContext:
         return ToolContext(
             session_id=self.turn.session_id,
@@ -344,7 +337,7 @@ class _ApprovalPrompt:
     request: InteractionRequest
 
 
-_IndexedApproval = tuple[int, ToolCall, _ApprovalPrompt]
+_IndexedApproval: TypeAlias = tuple[int, ToolCall, _ApprovalPrompt]
 
 
 def _merge_approval_request(

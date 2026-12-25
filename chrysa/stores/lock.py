@@ -20,7 +20,7 @@ class SessionLock(Protocol):
     def acquire(self, session_id: str) -> AbstractAsyncContextManager[None]: ...
 
 
-class InProcessSessionLock:
+class LocalSessionLock:
     """Process-local per-session mutex with automatic idle entry cleanup."""
 
     def __init__(self, wait: bool = False) -> None:

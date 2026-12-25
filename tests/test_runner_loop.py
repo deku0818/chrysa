@@ -17,15 +17,15 @@ from chrysa import (
     DrainToken,
     DurableInteractionChannel,
     ErrorEvent,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookRegistry,
     Inbox,
-    InMemorySessionStore,
     InteractionRequest,
     InteractionResponse,
     InterjectionEvent,
+    MemorySessionStore,
     ModelCompletedEvent,
     OutputTruncatedEvent,
     RateLimitError,
@@ -52,7 +52,7 @@ from chrysa.testing import FakeModelClient, ScriptedTurn
 
 
 async def test_output_truncation_text_continuation() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     model = FakeModelClient(
         [
             ScriptedTurn(
@@ -100,7 +100,7 @@ async def test_output_truncation_text_continuation() -> None:
 
 
 async def test_output_truncation_tool_call_rollback_and_abort() -> None:
-    store_tc = InMemorySessionStore()
+    store_tc = MemorySessionStore()
     model_tc = FakeModelClient(
         [
             ScriptedTurn(
@@ -206,7 +206,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
             ScriptedTurn(text="Included X!"),
         ]
     )
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     runner = AgentRunner(model=model, store=store, tools=[step_tool])
     res = await runner.run_to_completion(
         "t-inb", "start", context=RunContext(inbox=inbox)
@@ -231,7 +231,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
     assert res_d.drained is True
     assert len(model_drain.requests) == 0
 
-    store_rec = InMemorySessionStore()
+    store_rec = MemorySessionStore()
     await store_rec.append_messages(
         "t-rec",
         [
@@ -253,7 +253,7 @@ async def test_inbox_interjection_drain_and_cancel_recovery() -> None:
 
 
 async def test_cancel_mid_stream_persists_partial_reply() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     class _SlowModel(FakeModelClient):
         async def stream(self, request):
@@ -376,7 +376,7 @@ async def test_stop_hook_active_flag_and_run_none_continuation() -> None:
     assert len(after_users) == len(before_users)
     assert any(isinstance(e, TurnEndEvent) for e in events)
 
-    stale_store = InMemorySessionStore()
+    stale_store = MemorySessionStore()
     await stale_store.append_messages(
         "t-stale-none",
         [
@@ -466,7 +466,7 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
     def noop() -> str:
         return "ok"
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     model = FakeModelClient(
         [
             ScriptedTurn(
@@ -529,7 +529,7 @@ async def test_whole_turn_usage_aggregation_and_zero_call_resume() -> None:
     )
     assert dup_res.usage == Usage(input_tokens=10, output_tokens=5, total_tokens=15)
 
-    p_store = InMemorySessionStore()
+    p_store = MemorySessionStore()
     p_chan = DurableInteractionChannel(p_store)
 
     class _AskAll:
@@ -649,7 +649,7 @@ async def test_inbox_queued_batch_chaining_hooks_and_usage() -> None:
 
     @hooks.on("UserPromptSubmit")
     def on_submit(ctx: HookContext):
-        return HookAdditionalContext(text=f"turn-msgs={len(ctx.messages)}")
+        return HookAddition(text=f"turn-msgs={len(ctx.messages)}")
 
     @hooks.on("Stop")
     async def on_stop(ctx: HookContext):
@@ -693,7 +693,7 @@ async def test_inbox_queued_batch_chaining_hooks_and_usage() -> None:
             ),
         ]
     )
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     runner = AgentRunner(
         model=model, store=store, tools=[work_tool, followup_tool], hooks=hooks
     )
@@ -748,7 +748,7 @@ async def test_inbox_queue_preserved_on_pause_stop_drain_and_error() -> None:
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     inbox = Inbox()
     q_resume = inbox.push("Run after resume", mode="queue")
     runner = AgentRunner(
@@ -868,7 +868,7 @@ async def test_output_truncation_max_continuations_cap() -> None:
     with pytest.raises(ValueError, match="max_continuations"):
         RunnerConfig(max_continuations=-1)
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     model = FakeModelClient(
         [
             ScriptedTurn(text="seg-1", finish_reason="length"),
@@ -896,7 +896,7 @@ async def test_output_truncation_max_continuations_cap() -> None:
     assert isinstance(stored[-1], AssistantMessage)
     assert text_content(stored[-1]) == "seg-3"
 
-    zero_store = InMemorySessionStore()
+    zero_store = MemorySessionStore()
     zero_model = FakeModelClient(
         [
             ScriptedTurn(text="single-cut", finish_reason="length"),
@@ -920,7 +920,7 @@ async def test_runner_workspace_precedence_and_offloader_override(
 ) -> None:
     seen_ws: list[str] = []
     seen_hook_tmp: list[str] = []
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     hooks = HookRegistry()
     hooks.register(
         "UserPromptSubmit",

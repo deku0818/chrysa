@@ -11,7 +11,7 @@ import httpx
 
 from chrysa.hooks.schema import (
     TOOL_FILTERED_EVENTS,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookEvent,
@@ -135,16 +135,15 @@ class ShellHook:
         return parse_wire_output(data) if isinstance(data, dict) else None
 
     async def _spawn(self) -> asyncio.subprocess.Process:
-        pipes: dict[str, Any] = {
+        kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
+            **({"cwd": self.cwd} if self.cwd is not None else {}),
         }
-        if self.cwd is not None:
-            pipes["cwd"] = self.cwd
         if isinstance(self.command, str):
-            return await asyncio.create_subprocess_shell(self.command, **pipes)
-        return await asyncio.create_subprocess_exec(*self.command, **pipes)
+            return await asyncio.create_subprocess_shell(self.command, **kwargs)
+        return await asyncio.create_subprocess_exec(*self.command, **kwargs)
 
 
 class HttpHook:
@@ -174,16 +173,11 @@ class HttpHook:
 def parse_wire_output(raw: dict[str, Any]) -> HookResult:
     if raw.get("decision") in ("deny", "block"):
         return HookBlock(reason=str(raw.get("stopReason") or raw.get("reason") or ""))
-    additional = raw.get("additionalContext")
-    if isinstance(additional, str) and additional:
-        tag = (
-            raw["tag"]
-            if "tag" in raw and (raw["tag"] is None or isinstance(raw["tag"], str))
-            else REMINDER_TAG
-        )
-        raw_key = raw.get("key")
-        key = raw_key if isinstance(raw_key, str) and raw_key else None
-        return HookAdditionalContext(text=additional, tag=tag, key=key)
+    if isinstance(text := raw.get("additionalContext"), str) and text:
+        raw_tag = raw.get("tag", REMINDER_TAG)
+        tag = raw_tag if raw_tag is None or isinstance(raw_tag, str) else REMINDER_TAG
+        key = k if isinstance(k := raw.get("key"), str) and k else None
+        return HookAddition(text=text, tag=tag, key=key)
     return None
 
 

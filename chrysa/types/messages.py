@@ -231,12 +231,9 @@ def is_real_user_turn(message: Message) -> bool:
 
 
 def text_content(message: Message, *, include_injected: bool = False) -> str:
-    blocks = (
-        message.wire_content
-        if include_injected and isinstance(message, UserMessage)
-        else message.content
-    )
-    return blocks_text(blocks)
+    if include_injected and isinstance(message, UserMessage):
+        return blocks_text(message.wire_content)
+    return blocks_text(message.content)
 
 
 def thinking_content(message: AssistantMessage) -> str:

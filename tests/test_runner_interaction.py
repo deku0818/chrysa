@@ -9,15 +9,15 @@ from chrysa import (
     Ask,
     Deny,
     DurableInteractionChannel,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookRegistry,
-    InMemorySessionStore,
-    InProcessInteractionChannel,
     InteractionRequest,
     InteractionRequestedEvent,
     InteractionResponse,
+    LocalInteractionChannel,
+    MemorySessionStore,
     NullObserver,
     PauseSignal,
     PendingInteraction,
@@ -41,7 +41,7 @@ async def test_parallel_tools_allowed_does_not_wait_for_ask_and_preserves_order(
     None
 ):
     allowed_ran = asyncio.Event()
-    channel = InProcessInteractionChannel()
+    channel = LocalInteractionChannel()
 
     @tool
     async def fast_read(path: str) -> str:
@@ -73,7 +73,7 @@ async def test_parallel_tools_allowed_does_not_wait_for_ask_and_preserves_order(
             ScriptedTurn(text="All done."),
         ]
     )
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     runner = AgentRunner(
         model=model,
         store=store,
@@ -284,7 +284,7 @@ async def test_hooks_stop_pullback_pretool_deny_and_submit_block() -> None:
     def stop_hook(ctx: HookContext):
         if not pulled["done"]:
             pulled["done"] = True
-            return HookAdditionalContext(text="Please double check your answer.")
+            return HookAddition(text="Please double check your answer.")
         return None
 
     hooks.register("Stop", stop_hook)
@@ -357,7 +357,7 @@ async def test_resume_notifies_observer_and_offloads_large_answer(
         ) -> None:
             ended.append(f"{call.id}:{result.meta.get('offloaded', False)}")
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -425,7 +425,7 @@ async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
 
-    ch1 = InProcessInteractionChannel()
+    ch1 = LocalInteractionChannel()
     m1 = FakeModelClient(
         [
             ScriptedTurn(
@@ -449,7 +449,7 @@ async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
     assert any(isinstance(e, TurnEndEvent) for e in evs1)
     assert executed == []
 
-    ch2 = InProcessInteractionChannel()
+    ch2 = LocalInteractionChannel()
     m2 = FakeModelClient(
         [
             ScriptedTurn(
@@ -514,7 +514,7 @@ async def test_inprocess_cancel_all_stops_mixed_and_tool_stage() -> None:
                 return Ask(InteractionRequest(kind="tool_approval"))
             return Allow()
 
-    ch3 = InProcessInteractionChannel()
+    ch3 = LocalInteractionChannel()
     m3 = FakeModelClient(
         [
             ScriptedTurn(
@@ -545,7 +545,7 @@ async def test_inprocess_cancel_all_stops_mixed_and_tool_stage() -> None:
     ]
     assert [m.tool_call_id for m in stored3] == ["g3", "s3"]
 
-    ch4 = InProcessInteractionChannel()
+    ch4 = LocalInteractionChannel()
     m4 = FakeModelClient(
         [
             ScriptedTurn(
@@ -565,7 +565,7 @@ async def test_inprocess_cancel_all_stops_mixed_and_tool_stage() -> None:
 
 
 async def test_durable_resume_stop_clears_pending_and_fills_dangling() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     channel = DurableInteractionChannel(store)
 
     @tool
@@ -653,7 +653,7 @@ async def test_batch_tool_approvals_merges_and_applies_per_call_decisions() -> N
                 )
             )
 
-    channel = InProcessInteractionChannel()
+    channel = LocalInteractionChannel()
     model = FakeModelClient(
         [
             ScriptedTurn(
@@ -822,7 +822,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
     peak = 0
     started_order: list[str] = []
     allow_finished = asyncio.Event()
-    channel = InProcessInteractionChannel()
+    channel = LocalInteractionChannel()
 
     class _Obs(NullObserver):
         async def on_tool_start(self, session_id: str, call: ToolCall) -> None:
@@ -897,7 +897,7 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
 
 async def test_resume_restores_persisted_workspace_into_tool_context() -> None:
     seen: list[tuple[str, str, str]] = []
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     class _Auth:
         async def authorize(self, call: ToolCall, ctx: ToolContext):

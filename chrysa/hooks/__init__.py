@@ -17,7 +17,7 @@ from chrysa.hooks.inject import (
 )
 from chrysa.hooks.schema import (
     TOOL_FILTERED_EVENTS,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookEvent,
@@ -30,7 +30,7 @@ __all__ = [
     "HOOK_PROTOCOL_VERSION",
     "TOOL_FILTERED_EVENTS",
     "CallableHook",
-    "HookAdditionalContext",
+    "HookAddition",
     "HookBlock",
     "HookContext",
     "HookEvent",

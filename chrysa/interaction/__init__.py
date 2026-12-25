@@ -8,7 +8,7 @@ from chrysa.interaction.base import (
     ToolAuthorizer,
 )
 from chrysa.interaction.durable import DurableInteractionChannel
-from chrysa.interaction.inprocess import InProcessInteractionChannel
+from chrysa.interaction.local import LocalInteractionChannel
 from chrysa.types.interaction import (
     InteractionRequest,
     InteractionResponse,
@@ -24,11 +24,11 @@ __all__ = [
     "AuthDecision",
     "Deny",
     "DurableInteractionChannel",
-    "InProcessInteractionChannel",
     "InteractionChannel",
     "InteractionRequest",
     "InteractionResponse",
     "InteractionStage",
+    "LocalInteractionChannel",
     "PauseSignal",
     "PendingInteraction",
     "ToolAuthorizer",

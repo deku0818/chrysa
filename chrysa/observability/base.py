@@ -12,42 +12,28 @@ from chrysa.types.messages import AssistantMessage, ToolCall, ToolResultMessage
 @runtime_checkable
 class RunObserver(Protocol):
     async def on_event(self, session_id: str, event: RuntimeEvent) -> None: ...
-
     async def on_model_start(self, session_id: str, request: ModelRequest) -> None: ...
-
     async def on_model_end(
         self, session_id: str, message: AssistantMessage
     ) -> None: ...
-
     async def on_tool_start(self, session_id: str, call: ToolCall) -> None: ...
-
     async def on_tool_end(
         self, session_id: str, call: ToolCall, result: ToolResultMessage
     ) -> None: ...
-
     async def on_error(self, session_id: str, error: Exception) -> None: ...
 
 
 class NullObserver:
-    async def on_event(self, session_id: str, event: RuntimeEvent) -> None:
-        return None
-
-    async def on_model_start(self, session_id: str, request: ModelRequest) -> None:
-        return None
-
-    async def on_model_end(self, session_id: str, message: AssistantMessage) -> None:
-        return None
-
-    async def on_tool_start(self, session_id: str, call: ToolCall) -> None:
-        return None
-
+    async def on_event(self, session_id: str, event: RuntimeEvent) -> None: ...
+    async def on_model_start(self, session_id: str, request: ModelRequest) -> None: ...
+    async def on_model_end(
+        self, session_id: str, message: AssistantMessage
+    ) -> None: ...
+    async def on_tool_start(self, session_id: str, call: ToolCall) -> None: ...
     async def on_tool_end(
         self, session_id: str, call: ToolCall, result: ToolResultMessage
-    ) -> None:
-        return None
-
-    async def on_error(self, session_id: str, error: Exception) -> None:
-        return None
+    ) -> None: ...
+    async def on_error(self, session_id: str, error: Exception) -> None: ...
 
 
 class CompositeObserver:

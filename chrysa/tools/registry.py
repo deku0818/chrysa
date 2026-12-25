@@ -31,18 +31,13 @@ class ToolRegistry:
         self._enabled: frozenset[str] | None = (
             frozenset(enabled) if enabled is not None else None
         )
-        self._disabled: frozenset[str] = (
-            frozenset(disabled) if disabled is not None else frozenset()
-        )
+        self._disabled: frozenset[str] = frozenset(disabled or ())
 
-    def register_tool(self, tool: Tool) -> None:
-        self._static[tool.name] = tool
+    def register(self, *tools: Tool) -> None:
+        for tool in tools:
+            self._static[tool.name] = tool
 
-    def register_tools(self, tools: Sequence[Tool]) -> None:
-        for t in tools:
-            self.register_tool(t)
-
-    def unregister_tool(self, name: str) -> bool:
+    def unregister(self, name: str) -> bool:
         return self._static.pop(name, None) is not None
 
     def register_provider(self, name: str, provider: ProviderSource) -> None:
@@ -86,15 +81,12 @@ class ToolRegistry:
                 if not isinstance(res, BaseException):
                     collected.extend(res)
 
-        seen: set[str] = set()
+        seen = set(blocked)
         unique: list[Tool] = []
         for t in collected:
-            if t.name in seen or t.name in blocked:
-                continue
-            if allowed is not None and t.name not in allowed:
-                continue
-            seen.add(t.name)
-            unique.append(t)
+            if t.name not in seen and (allowed is None or t.name in allowed):
+                seen.add(t.name)
+                unique.append(t)
         return unique
 
 

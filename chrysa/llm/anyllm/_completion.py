@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from any_llm import AnyLLM
 
@@ -23,42 +23,33 @@ from chrysa.llm.anyllm._shared import (
     tools_wire,
 )
 from chrysa.llm.base import ModelCompletedEvent, ModelRequest, ModelStreamEvent
-from chrysa.types.events import (
-    SearchEndEvent,
-    SearchStartEvent,
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-    ToolCallGeneratingEvent,
-    UsageEvent,
-)
-from chrysa.types.messages import (
+from chrysa.types import (
     AssistantMessage,
     ContentBlock,
     DocumentBlock,
     ImageBlock,
     Message,
+    SearchEndEvent,
+    SearchStartEvent,
     ServerToolResultBlock,
     ServerToolUseBlock,
     TextBlock,
+    TextDeltaEvent,
     ThinkingBlock,
+    ThinkingDeltaEvent,
     ToolCall,
+    ToolCallGeneratingEvent,
     ToolResultMessage,
     ToolSpec,
     Usage,
+    UsageEvent,
     UserMessage,
     blocks_text,
     has_media,
     thinking_content,
 )
 
-ReasoningField = Literal["reasoning", "reasoning_content"]
-
-_DETAIL_TEXT_FIELDS = {
-    "reasoning.text": "text",
-    "reasoning.summary": "summary",
-    "summary": "summary",
-}
-_DETAIL_IDENTITY = ("id", "index", "format", "signature")
+ReasoningField: TypeAlias = Literal["reasoning", "reasoning_content"]
 
 
 @dataclass(frozen=True)
@@ -110,6 +101,14 @@ def decode(
 MODE = WireMode(encode=encode, send=send, decode=decode)
 
 
+_DETAIL_TEXT_FIELDS = {
+    "reasoning.text": "text",
+    "reasoning.summary": "summary",
+    "summary": "summary",
+}
+_DETAIL_IDENTITY = ("id", "index", "format", "signature")
+
+
 def _encode_messages(
     request: ModelRequest, messages: Sequence[Message], dialect: CompletionDialect
 ) -> WireMessages:
@@ -134,7 +133,7 @@ def _encode_messages(
                     "content": blocks_text(msg.content) or "(see attached media)",
                 }
             )
-            pending_attachments.extend(_tool_media_attachment_blocks(msg))
+            pending_attachments.extend(_media_attachment_blocks(msg))
             continue
 
         if (entry := _encode_message(msg, dialect)) is not None:
@@ -158,7 +157,7 @@ def _should_relocate_tool_media(
     )
 
 
-def _tool_media_attachment_blocks(msg: ToolResultMessage) -> list[ContentBlock]:
+def _media_attachment_blocks(msg: ToolResultMessage) -> list[ContentBlock]:
     label = (
         f"{msg.tool_name} ({msg.tool_call_id})" if msg.tool_name else msg.tool_call_id
     )
@@ -177,7 +176,11 @@ def _encode_message(msg: Message, dialect: CompletionDialect) -> dict[str, Any] 
         return {"role": "user", "content": _encode_blocks(msg.wire_content)}
     if isinstance(msg, AssistantMessage):
         return _encode_assistant(msg, dialect)
-    return _encode_tool_result(msg)
+    return {
+        "role": "tool",
+        "tool_call_id": msg.tool_call_id,
+        "content": _encode_blocks(msg.content),
+    }
 
 
 def _encode_blocks(blocks: Sequence[ContentBlock]) -> str | list[dict[str, Any]]:
@@ -249,14 +252,6 @@ def _encode_tool_call(call: ToolCall) -> dict[str, Any]:
     return entry
 
 
-def _encode_tool_result(msg: ToolResultMessage) -> dict[str, Any]:
-    return {
-        "role": "tool",
-        "tool_call_id": msg.tool_call_id,
-        "content": _encode_blocks(msg.content),
-    }
-
-
 def _encode_tool(spec: ToolSpec) -> dict[str, Any]:
     return {
         "type": "function",
@@ -297,24 +292,13 @@ class _CompletionDecoder:
         if getattr(choice, "finish_reason", None):
             self.finish_reason = str(choice.finish_reason)
         if (delta := getattr(choice, "delta", None)) is not None:
-            yield from self._feed_delta(delta)
+            yield from self._on_delta(delta)
 
     def finish(self) -> Iterator[ModelStreamEvent]:
         if not self.server_blocks and (
             self.annotations or self.web_search_requests > 0
         ):
-            sources = extract_sources(self.annotations)
-            call_id = "gemini_web_search"
-            yield SearchStartEvent(call_id=call_id, query="")
-            yield SearchEndEvent(call_id=call_id, sources=sources)
-            self.server_blocks.extend(
-                (
-                    ServerToolUseBlock(id=call_id, name="web_search", input={}),
-                    ServerToolResultBlock(
-                        tool_use_id=call_id, name="web_search", sources=sources
-                    ),
-                )
-            )
+            yield from self._emit_gemini_search()
         if self.detail_items:
             self.provider_extra["reasoning_details"] = _merge_reasoning_details(
                 self.detail_items
@@ -333,7 +317,6 @@ class _CompletionDecoder:
         blocks.extend(self.server_blocks)
         if self.text_parts:
             blocks.append(TextBlock("".join(self.text_parts)))
-
         tool_calls = tuple(
             ToolCall(
                 id=c.id or f"call_{i}",
@@ -355,7 +338,7 @@ class _CompletionDecoder:
             )
         )
 
-    def _feed_delta(self, delta: Any) -> Iterator[ModelStreamEvent]:
+    def _on_delta(self, delta: Any) -> Iterator[ModelStreamEvent]:
         reasoning_text = getattr(getattr(delta, "reasoning", None), "content", None)
         if reasoning_text:
             self.thinking_parts.append(reasoning_text)
@@ -385,9 +368,9 @@ class _CompletionDecoder:
             yield from events
 
         for call_delta in getattr(delta, "tool_calls", None) or ():
-            yield from self._feed_tool_call(call_delta)
+            yield from self._on_tool_call(call_delta)
 
-    def _feed_tool_call(self, call_delta: Any) -> Iterator[ModelStreamEvent]:
+    def _on_tool_call(self, call_delta: Any) -> Iterator[ModelStreamEvent]:
         raw_idx = getattr(call_delta, "index", None)
         raw_id = str(getattr(call_delta, "id", "") or "")
         if raw_idx is not None:
@@ -415,6 +398,20 @@ class _CompletionDecoder:
         call_extra = getattr(call_delta, "extra_content", None)
         if isinstance(call_extra, dict) and call_extra:
             merge_extra(call.extra, call_extra)
+
+    def _emit_gemini_search(self) -> Iterator[ModelStreamEvent]:
+        sources = extract_sources(self.annotations)
+        call_id = "gemini_web_search"
+        yield SearchStartEvent(call_id=call_id, query="")
+        yield SearchEndEvent(call_id=call_id, sources=sources)
+        self.server_blocks.extend(
+            (
+                ServerToolUseBlock(id=call_id, name="web_search", input={}),
+                ServerToolResultBlock(
+                    tool_use_id=call_id, name="web_search", sources=sources
+                ),
+            )
+        )
 
 
 def _extract_server_blocks(

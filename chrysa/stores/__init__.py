@@ -14,8 +14,8 @@ from chrysa.stores.base import (
 )
 from chrysa.stores.codec import AesCodec, JsonCodec, PayloadCodec
 from chrysa.stores.file import FileKVStore, FileSessionStore
-from chrysa.stores.lock import InProcessSessionLock, SessionBusyError, SessionLock
-from chrysa.stores.memory import InMemoryKVStore, InMemorySessionStore
+from chrysa.stores.lock import LocalSessionLock, SessionBusyError, SessionLock
+from chrysa.stores.memory import MemoryKVStore, MemorySessionStore
 from chrysa.stores.postgres import (
     POSTGRES_KV_SCHEMA,
     POSTGRES_SESSION_SCHEMAS,
@@ -42,10 +42,10 @@ __all__ = [
     "FileKVStore",
     "FileSessionStore",
     "HistoryPage",
-    "InMemoryKVStore",
-    "InMemorySessionStore",
-    "InProcessSessionLock",
     "JsonCodec",
+    "LocalSessionLock",
+    "MemoryKVStore",
+    "MemorySessionStore",
     "ModelContext",
     "PayloadCodec",
     "PostgresKVStore",

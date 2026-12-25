@@ -37,23 +37,6 @@ from chrysa.types.messages import Message
 Row: TypeAlias = tuple[Any, ...]
 T = TypeVar("T")
 
-_PLAIN_JSON = JsonCodec()
-_SESSION_COLUMNS = (
-    "session_id, workspace, created_at, updated_at, message_count, "
-    "title_text, title_blob, meta"
-)
-_INDEX_COLUMNS = (
-    "seq, turn_seq, kind, created_at, media_flags, content_text, content_blob"
-)
-_PENDING_ORDER = "ORDER BY created_at ASC, interaction_id ASC"
-_SEARCH_COLS = (
-    "session_id, session_title, workspace, scope, seq, turn_seq, created_at, body"
-)
-_SEARCH_SESSION_SELECT = (
-    "SELECT s.updated_at AS session_updated, s.session_id AS session_id, "
-    "COALESCE(s.title_text, '') AS session_title, s.workspace AS workspace, "
-)
-
 
 class SqlConnection(ABC):
     """Dialect primitives over one active connection; SQL uses ``?`` placeholders."""
@@ -163,10 +146,11 @@ class SqlSessionStore(BaseSessionStore):
         return [self._decode_session(row) for row in rows]
 
     async def delete_session(self, session_id: str) -> bool:
-        deleted = await self._db.execute(
-            "DELETE FROM chrysa_sessions WHERE session_id = ?", (session_id,)
-        )
-        return deleted > 0
+        return (
+            await self._db.execute(
+                "DELETE FROM chrysa_sessions WHERE session_id = ?", (session_id,)
+            )
+        ) > 0
 
     async def append_messages(
         self,
@@ -412,21 +396,20 @@ class SqlSessionStore(BaseSessionStore):
     async def _insert_projected_entries(
         self, conn: SqlConnection, session_id: str, stored: Sequence[StoredMessage]
     ) -> None:
-        initial_turn_seq: int | None = None
-        if needs_initial_turn_seq(stored):
-            turn_row = await conn.fetchone(
+        init_seq: int | None = None
+        if needs_initial_turn_seq(stored) and (
+            turn_row := await conn.fetchone(
                 "SELECT MAX(seq) FROM chrysa_message_index "
                 "WHERE session_id = ? AND kind = 'input'",
                 (session_id,),
             )
-            initial_turn_seq = turn_row[0] if turn_row is not None else None
-        for entry in project_messages(stored, initial_turn_seq):
-            flags, content_text, content_blob = self._encode_index_entry(entry)
+        ):
+            init_seq = turn_row[0]
+        for entry in project_messages(stored, init_seq):
+            flags, text, blob = self._encode_index_entry(entry)
             await conn.execute(
-                "INSERT INTO chrysa_message_index ("
-                "session_id, seq, turn_seq, kind, created_at, "
-                "media_flags, content_text, content_blob"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO chrysa_message_index (session_id, {_INDEX_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     entry.seq,
@@ -434,8 +417,8 @@ class SqlSessionStore(BaseSessionStore):
                     entry.kind,
                     entry.created_at,
                     flags,
-                    content_text,
-                    content_blob,
+                    text,
+                    blob,
                 ),
             )
 
@@ -496,25 +479,16 @@ class SqlSessionStore(BaseSessionStore):
         rows = await self._db.fetchall(full_sql, params)
         return [
             SearchHit(
-                session_id=hit_session_id,
+                session_id=hit_sid,
                 scope=scope,
                 snippet=snippet,
-                session_title=str(session_title),
-                workspace=str(hit_workspace),
+                session_title=str(title),
+                workspace=str(hit_ws),
                 seq=seq,
                 turn_seq=turn_seq,
                 created_at=created_at,
             )
-            for (
-                hit_session_id,
-                session_title,
-                hit_workspace,
-                scope,
-                seq,
-                turn_seq,
-                created_at,
-                body,
-            ) in rows
+            for hit_sid, title, hit_ws, scope, seq, turn_seq, created_at, body in rows
             if (snippet := build_snippet(str(body), pattern, snippet_chars)) is not None
         ]
 
@@ -672,11 +646,12 @@ class SqlKVStore(BaseKVStore):
         )
 
     async def delete(self, namespace: tuple[str, ...], key: str) -> bool:
-        deleted = await self._db.execute(
-            "DELETE FROM chrysa_kv WHERE namespace = ? AND key = ?",
-            (_encode_namespace(namespace), key),
-        )
-        return deleted > 0
+        return (
+            await self._db.execute(
+                "DELETE FROM chrysa_kv WHERE namespace = ? AND key = ?",
+                (_encode_namespace(namespace), key),
+            )
+        ) > 0
 
     async def list_keys(
         self, namespace: tuple[str, ...], *, prefix: str = ""
@@ -779,6 +754,24 @@ def kv_schema(*, real: str, blob: str) -> TableSchema:
             "PRIMARY KEY (namespace, key))",
         ),
     )
+
+
+_PLAIN_JSON = JsonCodec()
+_SESSION_COLUMNS = (
+    "session_id, workspace, created_at, updated_at, message_count, "
+    "title_text, title_blob, meta"
+)
+_INDEX_COLUMNS = (
+    "seq, turn_seq, kind, created_at, media_flags, content_text, content_blob"
+)
+_PENDING_ORDER = "ORDER BY created_at ASC, interaction_id ASC"
+_SEARCH_COLS = (
+    "session_id, session_title, workspace, scope, seq, turn_seq, created_at, body"
+)
+_SEARCH_SESSION_SELECT = (
+    "SELECT s.updated_at AS session_updated, s.session_id AS session_id, "
+    "COALESCE(s.title_text, '') AS session_title, s.workspace AS workspace, "
+)
 
 
 def _sqlite_fts_schema() -> TableSchema:

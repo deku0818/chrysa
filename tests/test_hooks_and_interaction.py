@@ -7,14 +7,14 @@ import pytest
 
 from chrysa import (
     CompositeObserver,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookRegistry,
     HttpHook,
-    InProcessInteractionChannel,
     InteractionRequest,
     InteractionResponse,
+    LocalInteractionChannel,
     NullObserver,
     PendingInteraction,
     ShellHook,
@@ -68,13 +68,11 @@ async def test_hook_registry_matcher_on_decorator_and_shell_hook() -> None:
     res = await shell.execute(
         HookContext(event="UserPromptSubmit", session_id="t1", workspace="/repo")
     )
-    assert res == HookAdditionalContext(
-        text="UserPromptSubmit:/repo", tag="env", key="env"
-    )
+    assert res == HookAddition(text="UserPromptSubmit:/repo", tag="env", key="env")
 
     assert parse_wire_output(
         {"additionalContext": "plain", "tag": None}
-    ) == HookAdditionalContext(text="plain", tag=None, key=None)
+    ) == HookAddition(text="plain", tag=None, key=None)
 
     assert parse_wire_output({"decision": "block", "stopReason": "nope"}) == HookBlock(
         reason="nope"
@@ -101,12 +99,12 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
     @hooks.on("UserPromptSubmit", "Compact")
     async def _env(ctx: HookContext):
         val = current["env"]
-        return HookAdditionalContext(val, tag="env", key="env") if val else None
+        return HookAddition(val, tag="env", key="env") if val else None
 
     @hooks.on("UserPromptSubmit", "Compact")
     async def _mem(ctx: HookContext):
         val = current["memory"]
-        return HookAdditionalContext(val, tag="memory", key="memory") if val else None
+        return HookAddition(val, tag="memory", key="memory") if val else None
 
     ctx = HookContext(event="UserPromptSubmit", session_id="t1", workspace="/a")
 
@@ -156,7 +154,7 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
     )
 
     rem1 = build_hook_reminders(
-        [HookAdditionalContext("branch: main", tag="git", key="git")], [m5]
+        [HookAddition("branch: main", tag="git", key="git")], [m5]
     )
     assert len(rem1) == 1
     assert "<git>\nbranch: main\n</git>" in text_content(rem1[0], include_injected=True)
@@ -164,7 +162,7 @@ async def test_hook_stateful_digest_and_transient_none() -> None:
     assert "env" in rem1[0].meta[CTX_DIGEST_KEY]
 
     rem2 = build_hook_reminders(
-        [HookAdditionalContext("branch: main", tag="git", key="git")], [m5, *rem1]
+        [HookAddition("branch: main", tag="git", key="git")], [m5, *rem1]
     )
     assert rem2 == []
 
@@ -175,7 +173,7 @@ async def test_inprocess_channel_tracks_pending_and_notifies() -> None:
     async def on_req(session_id: str, pending: PendingInteraction) -> None:
         seen.append(f"{session_id}:{pending.interaction_id}")
 
-    inproc = InProcessInteractionChannel(on_request=on_req)
+    inproc = LocalInteractionChannel(on_request=on_req)
     req = PendingInteraction(
         request=InteractionRequest(kind="tool_approval", payload={"tool": "bash"}),
         stage="authorize",
@@ -218,7 +216,7 @@ async def test_dispatch_collect_short_circuits_on_hook_block() -> None:
     )
     registry.register(
         "UserPromptSubmit",
-        lambda ctx: (seen.append("b"), HookAdditionalContext("late"))[1],
+        lambda ctx: (seen.append("b"), HookAddition("late"))[1],
     )
     results = await registry.dispatch_collect(
         HookContext(event="UserPromptSubmit", session_id="t1")
@@ -231,9 +229,7 @@ async def test_apply_hook_additions_preserves_existing_injected_blocks() -> None
     hooks = HookRegistry()
     hooks.register(
         ("UserPromptSubmit", "Compact"),
-        lambda ctx: HookAdditionalContext(
-            f"workspace: {ctx.workspace}", tag="env", key="env"
-        ),
+        lambda ctx: HookAddition(f"workspace: {ctx.workspace}", tag="env", key="env"),
     )
     ctx = HookContext(event="UserPromptSubmit", session_id="t1", workspace="/proj")
     base = UserMessage.from_content(

@@ -895,7 +895,7 @@ async def test_anyllm_completion_reasoning_details_and_reasoning_content_replay(
 
 
 def test_messages_encode_skips_empty_interrupted_thinking_assistant() -> None:
-    from chrysa.llm.anyllm import messages as anthropic_messages
+    from chrysa.llm.anyllm import _messages as anthropic_messages
 
     interrupted = AssistantMessage(
         content=(ThinkingBlock(text="partial thought", signature=""),),
@@ -951,7 +951,7 @@ def test_messages_encode_skips_empty_interrupted_thinking_assistant() -> None:
 
 
 async def test_responses_replays_encrypted_reasoning_and_tool_image() -> None:
-    from chrysa.llm.anyllm import responses as responses_mode
+    from chrysa.llm.anyllm import _responses as responses_mode
     from chrysa.types import ImageBlock
 
     async def raw_events():

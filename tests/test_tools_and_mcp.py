@@ -83,7 +83,7 @@ async def test_tool_registry_sources_dedup_and_filtering() -> None:
         return [dup, t3]
 
     reg = ToolRegistry()
-    reg.register_tool(t1)
+    reg.register(t1)
     reg.register_provider("mod", mod)
     reg.register_provider("dyn", dynamic_provider)
 
@@ -99,11 +99,15 @@ async def test_tool_registry_sources_dedup_and_filtering() -> None:
     assert [t.name for t in await view.get_tools()] == ["t2"]
     assert [t.name for t in await reg.get_tools()] == ["t1", "t2", "t3"]
 
-    assert reg.unregister_tool("t1") is True
-    assert reg.unregister_tool("t1") is False
+    assert reg.unregister("t1") is True
+    assert reg.unregister("t1") is False
     after_unreg = await reg.get_tools()
     assert [t.name for t in after_unreg] == ["t2", "t1", "t3"]
     assert (await after_unreg[1].execute({})).content == (TextBlock("shadowed"),)
+
+    reg_multi = ToolRegistry()
+    reg_multi.register(t1, t2)
+    assert [t.name for t in await reg_multi.get_tools()] == ["t1", "t2"]
 
 
 async def test_tool_offloader_writers_fallback_and_batch_budget(
@@ -273,6 +277,7 @@ async def test_mcp_conversion_and_pool_reconnect() -> None:
 
     tools = await pool.get_tools()
     assert [t.name for t in tools] == ["search"]
+    assert [t.name for t in await pool.load(cfg)] == ["search"]
 
     res = await tools[0].execute(
         {"q": "chrysa"}, ToolContext(tool_args={"tenant": "acme"})

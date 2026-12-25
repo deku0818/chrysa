@@ -199,26 +199,24 @@ def convert_mcp_result(raw: Any) -> ToolResult:
 
 
 def _convert_mcp_item(item: Any) -> ContentBlock | None:
-    item_type = getattr(item, "type", "")
-    if item_type == "text":
-        text = getattr(item, "text", "")
-        return TextBlock(text) if text else None
-    if item_type == "image":
-        return ImageBlock(
-            source_type="base64",
-            data=str(getattr(item, "data", "")),
-            media_type=str(getattr(item, "mimeType", "image/png")),
-        )
-    if item_type == "resource":
-        resource = getattr(item, "resource", None)
-        if resource is None:
-            return None
-        text = getattr(resource, "text", None)
-        if text is not None:
-            return TextBlock(str(text))
-        uri = getattr(resource, "uri", None)
-        return TextBlock(f"[resource: {uri}]") if uri else None
-    return TextBlock(str(item))
+    match getattr(item, "type", ""):
+        case "text":
+            return TextBlock(text) if (text := getattr(item, "text", "")) else None
+        case "image":
+            return ImageBlock(
+                source_type="base64",
+                data=str(getattr(item, "data", "")),
+                media_type=str(getattr(item, "mimeType", "image/png")),
+            )
+        case "resource":
+            if (res := getattr(item, "resource", None)) is None:
+                return None
+            if (text := getattr(res, "text", None)) is not None:
+                return TextBlock(str(text))
+            uri = getattr(res, "uri", None)
+            return TextBlock(f"[resource: {uri}]") if uri else None
+        case _:
+            return TextBlock(str(item))
 
 
 @cache

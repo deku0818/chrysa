@@ -10,7 +10,7 @@ from chrysa.types.interaction import (
 )
 
 
-class InProcessInteractionChannel:
+class LocalInteractionChannel:
     """Suspends the requesting coroutine in-process via asyncio.Future.
 
     Ideal for stateful long-lived connections (CLI, desktop apps, WebSocket

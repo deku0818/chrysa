@@ -20,7 +20,7 @@ from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message
 
 
-class InMemorySessionStore(BaseSessionStore):
+class MemorySessionStore(BaseSessionStore):
     """Process-local store that still round-trips every record through the codec."""
 
     def __init__(
@@ -154,9 +154,8 @@ class InMemorySessionStore(BaseSessionStore):
 
     async def delete_compactions_after(self, session_id: str, seq: int) -> int:
         bucket = self._compactions.get(session_id, [])
-        kept = [item for item in bucket if item[1] <= seq]
-        self._compactions[session_id] = kept
-        return len(bucket) - len(kept)
+        self._compactions[session_id] = [item for item in bucket if item[1] <= seq]
+        return len(bucket) - len(self._compactions[session_id])
 
     async def save_pending(self, session_id: str, pending: PendingInteraction) -> None:
         self._pending.setdefault(session_id, {})[pending.interaction_id] = (
@@ -188,7 +187,7 @@ class InMemorySessionStore(BaseSessionStore):
         return bucket.pop(interaction_id, None) is not None
 
 
-class InMemoryKVStore(BaseKVStore):
+class MemoryKVStore(BaseKVStore):
     def __init__(self, codec: PayloadCodec | None = None) -> None:
         super().__init__(codec)
         self._data: dict[tuple[str, ...], dict[str, bytes]] = {}

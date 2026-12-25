@@ -11,18 +11,16 @@ from chrysa.llm.base import (
     ModelRequest,
     ModelStreamEvent,
 )
-from chrysa.types.events import (
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-    UsageEvent,
-)
-from chrysa.types.messages import (
+from chrysa.types import (
     AssistantMessage,
     ContentBlock,
     TextBlock,
+    TextDeltaEvent,
     ThinkingBlock,
+    ThinkingDeltaEvent,
     ToolCall,
     Usage,
+    UsageEvent,
 )
 
 
@@ -75,13 +73,11 @@ class FakeModelClient(BaseModelClient):
         for event in turn.extra_events:
             yield event
 
-        if turn.thinking:
-            for piece in _split_chunks(turn.thinking, turn.chunk_size):
-                yield ThinkingDeltaEvent(delta=piece)
+        for piece in _split_chunks(turn.thinking, turn.chunk_size):
+            yield ThinkingDeltaEvent(delta=piece)
 
-        if turn.text:
-            for piece in _split_chunks(turn.text, turn.chunk_size):
-                yield TextDeltaEvent(delta=piece)
+        for piece in _split_chunks(turn.text, turn.chunk_size):
+            yield TextDeltaEvent(delta=piece)
 
         if turn.error is not None:
             raise turn.error
@@ -122,6 +118,8 @@ class _TurnCursor:
 
 
 def _split_chunks(text: str, size: int) -> list[str]:
+    if not text:
+        return []
     if size <= 0 or len(text) <= size:
         return [text]
     return [text[i : i + size] for i in range(0, len(text), size)]

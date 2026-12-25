@@ -18,39 +18,33 @@ from chrysa.llm.anyllm._shared import (
     media_url,
     parse_json_args,
     request_options,
+    str_attr,
     tools_wire,
 )
 from chrysa.llm.base import ModelCompletedEvent, ModelRequest, ModelStreamEvent
-from chrysa.types.events import (
-    SearchEndEvent,
-    SearchStartEvent,
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-    ToolCallGeneratingEvent,
-    UsageEvent,
-)
-from chrysa.types.messages import (
+from chrysa.types import (
     AssistantMessage,
     ContentBlock,
     DocumentBlock,
     ImageBlock,
     Message,
+    SearchEndEvent,
+    SearchStartEvent,
     ServerToolResultBlock,
     ServerToolUseBlock,
     TextBlock,
+    TextDeltaEvent,
     ThinkingBlock,
+    ThinkingDeltaEvent,
     ToolCall,
+    ToolCallGeneratingEvent,
     ToolResultMessage,
     ToolSpec,
     Usage,
+    UsageEvent,
     UserMessage,
     blocks_text,
     has_media,
-)
-
-_REASONING_DELTAS = (
-    "response.reasoning_summary_text.delta",
-    "response.reasoning_text.delta",
 )
 
 
@@ -84,6 +78,21 @@ async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
     return _wrap_non_stream_response(result)
 
 
+def decode(
+    raw_stream: AsyncIterator[Any], origin: tuple[str, ...]
+) -> AsyncIterator[ModelStreamEvent]:
+    return decode_stream(raw_stream, _ResponsesDecoder(origin))
+
+
+MODE = WireMode(encode=encode, send=send, decode=decode)
+
+
+_REASONING_DELTAS = (
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_text.delta",
+)
+
+
 async def _wrap_non_stream_response(response: Any) -> AsyncIterator[Any]:
     emitted_text = False
     for item in getattr(response, "output", None) or ():
@@ -106,15 +115,6 @@ async def _wrap_non_stream_response(response: Any) -> AsyncIterator[Any]:
         else "response.completed"
     )
     yield SimpleNamespace(type=terminal, response=response)
-
-
-def decode(
-    raw_stream: AsyncIterator[Any], origin: tuple[str, ...]
-) -> AsyncIterator[ModelStreamEvent]:
-    return decode_stream(raw_stream, _ResponsesDecoder(origin))
-
-
-MODE = WireMode(encode=encode, send=send, decode=decode)
 
 
 def _encode_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
@@ -217,9 +217,8 @@ class _ResponsesDecoder:
         elif event_type == "response.output_item.added":
             yield from self._on_item_added(getattr(event, "item", None))
         elif event_type == "response.function_call_arguments.delta":
-            call = self.pending_calls.get(str(getattr(event, "item_id", "") or ""))
-            delta = str(getattr(event, "delta", "") or "")
-            if call is not None and delta:
+            call = self.pending_calls.get(str_attr(event, "item_id"))
+            if call is not None and (delta := str_attr(event, "delta")):
                 call.args.append(delta)
                 yield ToolCallGeneratingEvent(
                     tool_call_id=call.id, tool_name=call.name, arguments_delta=delta
@@ -273,29 +272,29 @@ class _ResponsesDecoder:
         )
 
     def _on_item_added(self, item: Any) -> Iterator[ModelStreamEvent]:
-        item_type = getattr(item, "type", "")
+        item_type = str_attr(item, "type")
         if item_type == "function_call":
-            item_id = str(getattr(item, "id", "") or "")
+            item_id = str_attr(item, "id")
             self.pending_calls[item_id] = PendingCall(
-                id=str(getattr(item, "call_id", "") or item_id),
-                name=str(getattr(item, "name", "") or ""),
+                id=str_attr(item, "call_id", item_id),
+                name=str_attr(item, "name"),
             )
         elif item_type == "web_search_call":
             yield SearchStartEvent(
-                call_id=str(getattr(item, "id", "") or ""),
+                call_id=str_attr(item, "id"),
                 query=_action_query(getattr(item, "action", None)),
             )
 
     def _on_item_done(self, item: Any) -> Iterator[ModelStreamEvent]:
-        item_type = getattr(item, "type", "")
+        item_type = str_attr(item, "type")
         if item_type == "function_call":
-            item_id = str(getattr(item, "id", "") or "")
+            item_id = str_attr(item, "id")
             call = self.pending_calls.pop(item_id, None) or PendingCall(id=item_id)
             raw_args = getattr(item, "arguments", None)
             self.tool_calls.append(
                 ToolCall(
-                    id=str(getattr(item, "call_id", "") or call.id),
-                    name=str(getattr(item, "name", "") or call.name),
+                    id=str_attr(item, "call_id", call.id),
+                    name=str_attr(item, "name", call.name),
                     arguments=(
                         parse_json_args(raw_args)
                         if isinstance(raw_args, str)
@@ -304,7 +303,7 @@ class _ResponsesDecoder:
                 )
             )
         elif item_type == "web_search_call":
-            call_id = str(getattr(item, "id", "") or "")
+            call_id = str_attr(item, "id")
             query = _action_query(getattr(item, "action", None))
             self.server_blocks.append(
                 ServerToolUseBlock(
@@ -344,7 +343,7 @@ def _action_query(action: Any) -> str:
         return str(query)
     if queries := getattr(action, "queries", None):
         return ", ".join(str(q) for q in queries if q)
-    return str(getattr(action, "url", None) or "")
+    return str_attr(action, "url")
 
 
 def _search_item_sources(item: Any) -> tuple[dict[str, str], ...]:

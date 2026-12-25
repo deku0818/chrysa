@@ -7,9 +7,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
-from chrysa.types.events import RuntimeEvent
-from chrysa.types.interaction import PendingInteraction
-from chrysa.types.messages import AssistantMessage, ContentBlock, Usage, UserMessage
+from chrysa.types import (
+    AssistantMessage,
+    ContentBlock,
+    PendingInteraction,
+    RuntimeEvent,
+    Usage,
+    UserMessage,
+)
 
 InboxMode: TypeAlias = Literal["interject", "queue"]
 
@@ -40,20 +45,18 @@ class RunnerConfig:
     def __post_init__(self) -> None:
         if self.max_iterations <= 0:
             raise ValueError("max_iterations must be > 0")
-        if self.max_retries < 0:
-            raise ValueError("max_retries must be >= 0")
-        if self.max_continuations < 0:
-            raise ValueError("max_continuations must be >= 0")
-        if self.retry_delay < 0:
-            raise ValueError("retry_delay must be >= 0")
-        if self.retry_max_delay < 0:
-            raise ValueError("retry_max_delay must be >= 0")
         if self.max_tool_concurrency is not None and self.max_tool_concurrency <= 0:
             raise ValueError("max_tool_concurrency must be > 0 or None")
-        if self.compact_failure_threshold < 0:
-            raise ValueError("compact_failure_threshold must be >= 0")
-        if self.compact_cooldown < 0:
-            raise ValueError("compact_cooldown must be >= 0")
+        for name in (
+            "max_retries",
+            "max_continuations",
+            "retry_delay",
+            "retry_max_delay",
+            "compact_failure_threshold",
+            "compact_cooldown",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
 
 
 @dataclass(frozen=True)

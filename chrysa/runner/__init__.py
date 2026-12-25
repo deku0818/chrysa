@@ -8,7 +8,12 @@ from chrysa.runner.config import (
     RunnerConfig,
     RunResult,
 )
-from chrysa.runner.engine import AgentRunner
+from chrysa.runner.engine import (
+    AgentRunner,
+    InteractionSpec,
+    ObserverSpec,
+    ToolSource,
+)
 
 __all__ = [
     "DEFAULT_CONTINUE_PROMPT",
@@ -17,7 +22,10 @@ __all__ = [
     "DrainToken",
     "Inbox",
     "InboxMode",
+    "InteractionSpec",
+    "ObserverSpec",
     "RunContext",
     "RunResult",
     "RunnerConfig",
+    "ToolSource",
 ]

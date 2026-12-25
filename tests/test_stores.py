@@ -16,10 +16,10 @@ from chrysa import (
     FileKVStore,
     FileSessionStore,
     ImageBlock,
-    InMemoryKVStore,
-    InMemorySessionStore,
-    InProcessSessionLock,
     JsonCodec,
+    LocalSessionLock,
+    MemoryKVStore,
+    MemorySessionStore,
     PostgresKVStore,
     PostgresSessionStore,
     SessionBusyError,
@@ -36,10 +36,10 @@ from chrysa.testing import KVStoreContract, SessionStoreContract
 _AES_KEY = b"0123456789abcdef"
 
 
-class TestInMemorySessionStore(SessionStoreContract):
+class TestMemorySessionStore(SessionStoreContract):
     @pytest.fixture
     async def session_store(self) -> AsyncIterator[BaseSessionStore]:
-        async with InMemorySessionStore() as store:
+        async with MemorySessionStore() as store:
             yield store
 
 
@@ -57,10 +57,10 @@ class TestSqliteSessionStore(SessionStoreContract):
             yield store
 
 
-class TestInMemoryKVStore(KVStoreContract):
+class TestMemoryKVStore(KVStoreContract):
     @pytest.fixture
     async def kv_store(self) -> AsyncIterator[BaseKVStore]:
-        async with InMemoryKVStore() as store:
+        async with MemoryKVStore() as store:
             yield store
 
 
@@ -305,7 +305,7 @@ def test_aes_codec_validation_and_tamper_detection() -> None:
 async def test_inprocess_session_lock_conflict_queue_and_cleanup(
     tmp_path: Path,
 ) -> None:
-    fast_fail = InProcessSessionLock(wait=False)
+    fast_fail = LocalSessionLock(wait=False)
     async with fast_fail.acquire("s1"):
         assert fast_fail.active_count == 1
         with pytest.raises(SessionBusyError) as exc_info:
@@ -316,7 +316,7 @@ async def test_inprocess_session_lock_conflict_queue_and_cleanup(
             assert fast_fail.active_count == 2
     assert fast_fail.active_count == 0
 
-    queuing = InProcessSessionLock(wait=True)
+    queuing = LocalSessionLock(wait=True)
     order: list[str] = []
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -351,7 +351,7 @@ async def test_inprocess_session_lock_conflict_queue_and_cleanup(
     assert order == ["holder_in", "holder_out", "waiter_in"]
     assert queuing.active_count == 0
 
-    shared_lock = InProcessSessionLock(wait=False)
+    shared_lock = LocalSessionLock(wait=False)
     async with (
         FileSessionStore(tmp_path / "f", session_lock=shared_lock) as fs,
         SqliteSessionStore(tmp_path / "s.db", session_lock=shared_lock) as sq,

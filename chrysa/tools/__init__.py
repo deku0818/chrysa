@@ -1,4 +1,5 @@
 from chrysa.tools.base import (
+    InteractionRequester,
     Tool,
     ToolContext,
     ToolHandler,
@@ -15,6 +16,7 @@ from chrysa.tools.offload import (
     OffloadFn,
     OffloadWriter,
     ToolOffloader,
+    WriterSpec,
 )
 from chrysa.tools.registry import ProviderSource, ToolRegistry
 
@@ -22,6 +24,7 @@ __all__ = [
     "DEFAULT_TOOL_OFFLOADER",
     "MIN_TOOL_RESULT_BYTES",
     "FileOffloadWriter",
+    "InteractionRequester",
     "OffloadContext",
     "OffloadFn",
     "OffloadWriter",
@@ -34,5 +37,6 @@ __all__ = [
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",
+    "WriterSpec",
     "tool",
 ]

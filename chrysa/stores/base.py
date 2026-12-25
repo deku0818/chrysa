@@ -22,7 +22,7 @@ from chrysa.stores._projection import (
     split_window,
 )
 from chrysa.stores.codec import JsonCodec, PayloadCodec
-from chrysa.stores.lock import InProcessSessionLock, SessionLock
+from chrysa.stores.lock import LocalSessionLock, SessionLock
 from chrysa.types.interaction import PendingInteraction
 from chrysa.types.messages import Message, Usage, UserMessage
 from chrysa.types.serde import from_data, to_data
@@ -70,10 +70,8 @@ class ModelContext:
 
     @property
     def messages(self) -> tuple[Message, ...]:
-        tail_messages = tuple(item.message for item in self.tail)
-        if self.compaction is None:
-            return tail_messages
-        return (self.compaction.message, *tail_messages)
+        prefix = (self.compaction.message,) if self.compaction else ()
+        return (*prefix, *(item.message for item in self.tail))
 
 
 @dataclass(frozen=True)
@@ -105,26 +103,19 @@ class BaseSessionStore(ABC):
         session_lock: SessionLock | None = None,
     ) -> None:
         self.codec: PayloadCodec = codec or JsonCodec()
-        self.session_lock: SessionLock = session_lock or InProcessSessionLock()
+        self.session_lock: SessionLock = session_lock or LocalSessionLock()
 
     def acquire_session(self, session_id: str) -> AbstractAsyncContextManager[None]:
         return self.session_lock.acquire(session_id)
 
     @abstractmethod
     async def get_session(self, session_id: str) -> SessionRecord | None: ...
-
     @abstractmethod
     async def upsert_session(self, record: SessionRecord) -> None: ...
-
     @abstractmethod
     async def list_sessions(
-        self,
-        *,
-        workspace: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
+        self, *, workspace: str | None = None, limit: int = 50, offset: int = 0
     ) -> list[SessionRecord]: ...
-
     @abstractmethod
     async def delete_session(self, session_id: str) -> bool: ...
 
@@ -136,7 +127,6 @@ class BaseSessionStore(ABC):
         *,
         workspace: str | None = None,
     ) -> list[StoredMessage]: ...
-
     @abstractmethod
     async def get_messages(
         self,
@@ -147,7 +137,6 @@ class BaseSessionStore(ABC):
         limit: int | None = None,
         reverse: bool = False,
     ) -> list[StoredMessage]: ...
-
     @abstractmethod
     async def delete_messages_after(self, session_id: str, seq: int) -> int: ...
 
@@ -155,15 +144,12 @@ class BaseSessionStore(ABC):
     async def save_compaction(
         self, session_id: str, compaction: CompactionRecord
     ) -> None: ...
-
     @abstractmethod
     async def get_latest_compaction(
         self, session_id: str
     ) -> CompactionRecord | None: ...
-
     @abstractmethod
     async def list_compactions(self, session_id: str) -> list[CompactionRecord]: ...
-
     @abstractmethod
     async def delete_compactions_after(self, session_id: str, seq: int) -> int: ...
 
@@ -171,15 +157,12 @@ class BaseSessionStore(ABC):
     async def save_pending(
         self, session_id: str, pending: PendingInteraction
     ) -> None: ...
-
     @abstractmethod
     async def get_pending(
         self, session_id: str, interaction_id: str
     ) -> PendingInteraction | None: ...
-
     @abstractmethod
     async def list_pending(self, session_id: str) -> list[PendingInteraction]: ...
-
     @abstractmethod
     async def clear_pending(
         self, session_id: str, interaction_id: str | None = None

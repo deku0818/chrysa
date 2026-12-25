@@ -3,10 +3,6 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol, runtime_checkable
 
-_AES_MAGIC = b"CHRYSA_AES1:"
-_NONCE_SIZE = 12
-_TAG_SIZE = 16
-
 
 @runtime_checkable
 class PayloadCodec(Protocol):
@@ -72,3 +68,8 @@ class AesCodec:
         cipher = self._aes.new(self._key, self._aes.MODE_GCM, nonce=nonce)
         plaintext = cipher.decrypt_and_verify(ciphertext, tag)
         return self._inner.decode(plaintext)
+
+
+_AES_MAGIC = b"CHRYSA_AES1:"
+_NONCE_SIZE = 12
+_TAG_SIZE = 16

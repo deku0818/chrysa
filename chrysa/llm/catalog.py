@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import tempfile
 import time
 import weakref
 from collections.abc import Mapping
@@ -17,27 +16,9 @@ from typing import Any
 
 import httpx
 
+from chrysa.types.paths import atomic_write
+
 logger = logging.getLogger(__name__)
-
-_MODELS_DEV_URL = "https://models.dev/api.json"
-_CACHE_TTL = 86_400.0
-_RETRY_BACKOFF = 300.0
-_FETCH_TIMEOUT = 15.0
-_SIMILARITY_THRESHOLD = 0.85
-
-_OFFICIAL_PROVIDERS = frozenset(
-    "anthropic openai google google-vertex google-vertex-anthropic deepseek "
-    "alibaba alibaba-cn moonshotai moonshotai-cn zhipuai zai minimax "
-    "minimax-cn xai mistral".split()
-)
-_PROVIDER_ALIASES = {
-    "gemini": "google",
-    "vertexai": "google-vertex",
-    "moonshot": "moonshotai",
-    "dashscope": "alibaba",
-}
-_TOKEN_RE = re.compile(r"[^a-z0-9]+")
-_DATE_RE = re.compile(r"(?:^|(?<=[^a-z0-9]))20\d{2}(?:[-_/.]?\d{2}){2}(?=$|[^a-z0-9])")
 
 
 @dataclass(frozen=True)
@@ -49,23 +30,6 @@ class ModelInfo:
     reasoning: bool = False
     reasoning_efforts: tuple[str, ...] = ()
     reasoning_toggle: bool = False
-
-
-@dataclass(frozen=True)
-class _CatalogIndex:
-    bare: dict[str, ModelInfo]
-    qualified: dict[str, ModelInfo]
-    by_tokens: dict[tuple[str, ...], ModelInfo]
-    by_sorted_tokens: dict[tuple[str, ...], ModelInfo]
-    by_nums: dict[tuple[str, ...], tuple[str, ...]]
-
-
-_cached_index: _CatalogIndex | None = None
-_cached_expires_at = 0.0
-_retry_after = 0.0
-_loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-    weakref.WeakKeyDictionary()
-)
 
 
 async def resolve_model_info(
@@ -109,6 +73,44 @@ async def search_models(query: str, *, limit: int = 20) -> list[ModelInfo]:
     return hits[:limit]
 
 
+_MODELS_DEV_URL = "https://models.dev/api.json"
+_CACHE_TTL = 86_400.0
+_RETRY_BACKOFF = 300.0
+_FETCH_TIMEOUT = 15.0
+_SIMILARITY_THRESHOLD = 0.85
+
+_OFFICIAL_PROVIDERS = frozenset(
+    "anthropic openai google google-vertex google-vertex-anthropic deepseek "
+    "alibaba alibaba-cn moonshotai moonshotai-cn zhipuai zai minimax "
+    "minimax-cn xai mistral".split()
+)
+_PROVIDER_ALIASES = {
+    "gemini": "google",
+    "vertexai": "google-vertex",
+    "moonshot": "moonshotai",
+    "dashscope": "alibaba",
+}
+_TOKEN_RE = re.compile(r"[^a-z0-9]+")
+_DATE_RE = re.compile(r"(?:^|(?<=[^a-z0-9]))20\d{2}(?:[-_/.]?\d{2}){2}(?=$|[^a-z0-9])")
+
+
+@dataclass(frozen=True)
+class _CatalogIndex:
+    bare: dict[str, ModelInfo]
+    qualified: dict[str, ModelInfo]
+    by_tokens: dict[tuple[str, ...], ModelInfo]
+    by_sorted_tokens: dict[tuple[str, ...], ModelInfo]
+    by_nums: dict[tuple[str, ...], tuple[str, ...]]
+
+
+_cached_index: _CatalogIndex | None = None
+_cached_expires_at = 0.0
+_retry_after = 0.0
+_loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _cache_path() -> Path:
     root = (
         Path(env)
@@ -142,8 +144,8 @@ async def _ensure_index() -> _CatalogIndex | None:
             return _cached_index
 
         path = _cache_path()
-        disk_idx = _load_disk_index(path) if path.exists() else None
-        if path.exists() and disk_idx is None:
+        disk_idx = None
+        if path.exists() and (disk_idx := _load_disk_index(path)) is None:
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
         if disk_idx is not None:
@@ -171,7 +173,7 @@ async def _ensure_index() -> _CatalogIndex | None:
             return _cached_index
 
         with contextlib.suppress(OSError):
-            _atomic_write_json(path, raw)
+            atomic_write(path, json.dumps(raw, separators=(",", ":")).encode("utf-8"))
         _cached_index = idx
         _cached_expires_at = time.monotonic() + _CACHE_TTL
         _retry_after = 0.0
@@ -190,20 +192,6 @@ def _load_disk_index(path: Path) -> _CatalogIndex | None:
         return _parse_index(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, UnicodeDecodeError, ValueError, TypeError):
         return None
-
-
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(blob)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
 
 
 def _lookup_exact(idx: _CatalogIndex, model: str) -> ModelInfo | None:
@@ -268,12 +256,11 @@ def _resolve_auto(idx: _CatalogIndex, query: str, provider: str) -> ModelInfo | 
         return hit
 
     pool = idx.by_nums.get(_num_sig(core), ())
-    best = max(pool, key=lambda k: SequenceMatcher(None, query, k).ratio(), default="")
-    return (
-        idx.bare[best]
-        if best and SequenceMatcher(None, query, best).ratio() >= _SIMILARITY_THRESHOLD
-        else None
+    best_score, best = max(
+        ((SequenceMatcher(None, query, k).ratio(), k) for k in pool),
+        default=(0.0, ""),
     )
+    return idx.bare[best] if best_score >= _SIMILARITY_THRESHOLD else None
 
 
 def _pos_int(val: Any) -> int | None:

@@ -17,6 +17,7 @@ from chrysa.llm.anyllm._shared import (
     media_source,
     parse_json_args,
     request_options,
+    str_attr,
     system_content,
     tools_wire,
 )
@@ -27,43 +28,29 @@ from chrysa.llm.base import (
     ModelStreamEvent,
     PromptTooLongError,
 )
-from chrysa.types.events import (
-    SearchEndEvent,
-    SearchStartEvent,
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-    ToolCallGeneratingEvent,
-    UsageEvent,
-)
-from chrysa.types.messages import (
+from chrysa.types import (
     AssistantMessage,
     ContentBlock,
     DocumentBlock,
     ImageBlock,
     Message,
+    SearchEndEvent,
+    SearchStartEvent,
     ServerToolResultBlock,
     ServerToolUseBlock,
     TextBlock,
+    TextDeltaEvent,
     ThinkingBlock,
+    ThinkingDeltaEvent,
     ToolCall,
+    ToolCallGeneratingEvent,
     ToolResultMessage,
     ToolSpec,
     Usage,
+    UsageEvent,
     UserMessage,
     blocks_text,
     has_media,
-)
-
-_FINISH_REASONS = {
-    "max_tokens": "length",
-    "tool_use": "tool_calls",
-    "refusal": "content_filter",
-}
-_USAGE_FIELDS = (
-    ("input_tokens", "raw_input"),
-    ("output_tokens", "output"),
-    ("cache_read_input_tokens", "cache_read"),
-    ("cache_creation_input_tokens", "cache_write"),
 )
 
 
@@ -109,6 +96,32 @@ def encode(
     )
 
 
+async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
+    return await client.amessages(**kwargs)
+
+
+def decode(
+    raw_stream: AsyncIterator[Any], origin: tuple[str, ...]
+) -> AsyncIterator[ModelStreamEvent]:
+    return decode_stream(raw_stream, _MessagesDecoder(origin))
+
+
+MODE = WireMode(encode=encode, send=send, decode=decode)
+
+
+_FINISH_REASONS = {
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "refusal": "content_filter",
+}
+_USAGE_FIELDS = (
+    ("input_tokens", "raw_input"),
+    ("output_tokens", "output"),
+    ("cache_read_input_tokens", "cache_read"),
+    ("cache_creation_input_tokens", "cache_write"),
+)
+
+
 def _apply_reasoning_effort(
     effort: str,
     *,
@@ -133,19 +146,6 @@ def _apply_reasoning_effort(
     return output_format
 
 
-async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
-    return await client.amessages(**kwargs)
-
-
-def decode(
-    raw_stream: AsyncIterator[Any], origin: tuple[str, ...]
-) -> AsyncIterator[ModelStreamEvent]:
-    return decode_stream(raw_stream, _MessagesDecoder(origin))
-
-
-MODE = WireMode(encode=encode, send=send, decode=decode)
-
-
 def _encode_messages(
     request: ModelRequest, messages: Sequence[Message]
 ) -> WireMessages:
@@ -156,11 +156,7 @@ def _encode_messages(
                 wire.append({"role": "assistant", "content": parts})
             continue
         parts = (
-            [
-                _encode_block(b)
-                for b in msg.wire_content
-                if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
-            ]
+            _encode_blocks(msg.wire_content)
             if isinstance(msg, UserMessage)
             else [_encode_tool_result(msg)]
         )
@@ -172,6 +168,14 @@ def _encode_messages(
             wire.append({"role": "user", "content": parts})
     apply_tail_cache_control(wire, request.cache_control)
     return wire
+
+
+def _encode_blocks(blocks: Sequence[ContentBlock]) -> list[dict[str, Any]]:
+    return [
+        _encode_block(b)
+        for b in blocks
+        if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
+    ]
 
 
 def _encode_block(block: TextBlock | ImageBlock | DocumentBlock) -> dict[str, Any]:
@@ -211,11 +215,7 @@ def _encode_assistant(msg: AssistantMessage) -> list[dict[str, Any]]:
 
 def _encode_tool_result(msg: ToolResultMessage) -> dict[str, Any]:
     content: str | list[dict[str, Any]] = (
-        [
-            _encode_block(b)
-            for b in msg.content
-            if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
-        ]
+        _encode_blocks(msg.content)
         if has_media(msg.content)
         else blocks_text(msg.content)
     )
@@ -269,7 +269,7 @@ class _OpenBlock:
     type: str = ""
     id: str = ""
     name: str = ""
-    text: list[str] = field(default_factory=list)
+    text_parts: list[str] = field(default_factory=list)
     signature: str = ""
     data: str = ""
     json_parts: list[str] = field(default_factory=list)
@@ -278,19 +278,15 @@ class _OpenBlock:
 
     @classmethod
     def from_raw(cls, raw: Any) -> _OpenBlock:
-        block_type = getattr(raw, "type", "")
+        block_type = str_attr(raw, "type")
         raw_input = getattr(raw, "input", None)
-        block_id = (
-            getattr(raw, "tool_use_id", "")
-            if block_type == "web_search_tool_result"
-            else getattr(raw, "id", "") or ""
-        )
+        id_attr = "tool_use_id" if block_type == "web_search_tool_result" else "id"
         return cls(
             type=block_type,
-            id=str(block_id),
-            name=str(getattr(raw, "name", "") or ""),
-            signature=str(getattr(raw, "signature", "") or ""),
-            data=str(getattr(raw, "data", "") or ""),
+            id=str_attr(raw, id_attr),
+            name=str_attr(raw, "name"),
+            signature=str_attr(raw, "signature"),
+            data=str_attr(raw, "data"),
             initial_input=dict(raw_input) if isinstance(raw_input, dict) else {},
             sources=(
                 extract_sources(getattr(raw, "content", None))
@@ -300,31 +296,34 @@ class _OpenBlock:
         )
 
     def close(self) -> ContentBlock | ToolCall | None:
-        if self.type == "text":
-            body = "".join(self.text)
-            return TextBlock(body) if body else None
-        if self.type == "thinking":
-            return ThinkingBlock(text="".join(self.text), signature=self.signature)
-        if self.type == "redacted_thinking":
-            return ThinkingBlock(redacted_data=self.data)
-        if self.type == "tool_use":
-            return ToolCall(
-                id=self.id,
-                name=self.name,
-                arguments=parse_json_args("".join(self.json_parts)),
-            )
-        if self.type == "server_tool_use":
-            parsed = (
-                parse_json_args("".join(self.json_parts))
-                if self.json_parts
-                else self.initial_input
-            )
-            return ServerToolUseBlock(id=self.id, name=self.name, input=parsed)
-        if self.type == "web_search_tool_result":
-            return ServerToolResultBlock(
-                tool_use_id=self.id, name="web_search", sources=self.sources
-            )
-        return None
+        match self.type:
+            case "text":
+                return TextBlock(body) if (body := "".join(self.text_parts)) else None
+            case "thinking":
+                return ThinkingBlock(
+                    text="".join(self.text_parts), signature=self.signature
+                )
+            case "redacted_thinking":
+                return ThinkingBlock(redacted_data=self.data)
+            case "tool_use":
+                return ToolCall(
+                    id=self.id,
+                    name=self.name,
+                    arguments=parse_json_args("".join(self.json_parts)),
+                )
+            case "server_tool_use":
+                parsed = (
+                    parse_json_args("".join(self.json_parts))
+                    if self.json_parts
+                    else self.initial_input
+                )
+                return ServerToolUseBlock(id=self.id, name=self.name, input=parsed)
+            case "web_search_tool_result":
+                return ServerToolResultBlock(
+                    tool_use_id=self.id, name="web_search", sources=self.sources
+                )
+            case _:
+                return None
 
 
 class _MessagesDecoder:
@@ -390,21 +389,17 @@ class _MessagesDecoder:
     def _on_block_delta(self, event: Any) -> Iterator[ModelStreamEvent]:
         block = self.open_blocks.get(int(getattr(event, "index", 0))) or _OpenBlock()
         delta = getattr(event, "delta", None)
-        delta_type = getattr(delta, "type", "")
-        if delta_type == "text_delta" and (
-            piece := str(getattr(delta, "text", "") or "")
-        ):
-            block.text.append(piece)
+        delta_type = str_attr(delta, "type")
+        if delta_type == "text_delta" and (piece := str_attr(delta, "text")):
+            block.text_parts.append(piece)
             yield TextDeltaEvent(delta=piece)
-        elif delta_type == "thinking_delta" and (
-            piece := str(getattr(delta, "thinking", "") or "")
-        ):
-            block.text.append(piece)
+        elif delta_type == "thinking_delta" and (piece := str_attr(delta, "thinking")):
+            block.text_parts.append(piece)
             yield ThinkingDeltaEvent(delta=piece)
         elif delta_type == "signature_delta":
-            block.signature += str(getattr(delta, "signature", "") or "")
+            block.signature += str_attr(delta, "signature")
         elif delta_type == "input_json_delta" and (
-            piece := str(getattr(delta, "partial_json", "") or "")
+            piece := str_attr(delta, "partial_json")
         ):
             block.json_parts.append(piece)
             if block.type == "tool_use":

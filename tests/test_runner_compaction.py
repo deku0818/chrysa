@@ -14,15 +14,15 @@ from chrysa import (
     Compactor,
     CompactStartEvent,
     DurableInteractionChannel,
-    HookAdditionalContext,
+    HookAddition,
     HookBlock,
     HookContext,
     HookRegistry,
     ImageBlock,
-    InMemorySessionStore,
-    InProcessSessionLock,
     InteractionRequest,
     InteractionResponse,
+    LocalSessionLock,
+    MemorySessionStore,
     ModelCompletedEvent,
     ModelRequest,
     NullObserver,
@@ -43,7 +43,7 @@ from chrysa.testing import FakeModelClient, ScriptedTurn
 
 
 async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     compactor = Compactor(threshold=0.8)
 
     @tool
@@ -102,7 +102,7 @@ async def test_compaction_and_ptl_forced_retry_preserves_full_history() -> None:
 
 
 async def test_compaction_overflow_fallback_and_empty_rejection() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     compactor = Compactor(threshold=0.5, overflow_retries=3, drop_ratio=0.5)
     model = FakeModelClient(
         [
@@ -138,7 +138,7 @@ async def test_compaction_overflow_fallback_and_empty_rejection() -> None:
     assert len(model.requests[4].messages) < len(model.requests[3].messages)
     assert isinstance(model.requests[4].messages[0], UserMessage)
 
-    store2 = InMemorySessionStore()
+    store2 = MemorySessionStore()
     model2 = FakeModelClient(
         [
             ScriptedTurn(text="b1", usage=Usage(input_tokens=10, output_tokens=5)),
@@ -167,12 +167,10 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
     hooks = HookRegistry()
     hooks.register(
         ("UserPromptSubmit", "Compact"),
-        lambda ctx: HookAdditionalContext(
-            f"workspace: {ctx.workspace}", tag="env", key="env"
-        ),
+        lambda ctx: HookAddition(f"workspace: {ctx.workspace}", tag="env", key="env"),
     )
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     model = FakeModelClient(
         [
             ScriptedTurn(text="r1", usage=Usage(input_tokens=10, output_tokens=5)),
@@ -220,7 +218,7 @@ async def test_ptl_rebuild_preserves_workspace_and_output_retry_does_not_leak() 
 
 
 async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     @tool
     def step(n: int) -> str:
@@ -298,7 +296,7 @@ async def test_mid_loop_proactive_compaction_and_second_trigger() -> None:
 
 
 async def test_compaction_retries_transient_error() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     model = FakeModelClient(
         [
             ScriptedTurn(text="r1", usage=Usage(input_tokens=60, output_tokens=5)),
@@ -326,7 +324,7 @@ async def test_compaction_retries_transient_error() -> None:
 
 
 async def test_resume_triggers_proactive_compaction_before_next_model_call() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -385,17 +383,17 @@ async def test_resume_triggers_proactive_compaction_before_next_model_call() -> 
 async def test_compaction_persists_latest_state_before_summary_and_survives_resume() -> (
     None
 ):
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     state = {"memory": "v1: initial"}
     hooks = HookRegistry()
 
     @hooks.on("UserPromptSubmit", "Compact")
     async def _env(ctx: HookContext):
-        return HookAdditionalContext("workspace: /proj", tag="env", key="env")
+        return HookAddition("workspace: /proj", tag="env", key="env")
 
     @hooks.on("UserPromptSubmit", "Compact")
     async def _mem(ctx: HookContext):
-        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
+        return HookAddition(state["memory"], tag="memory", key="memory")
 
     @tool
     async def ask_user(q: str, ctx: ToolContext) -> str:
@@ -473,17 +471,17 @@ async def test_compaction_persists_latest_state_before_summary_and_survives_resu
 
 
 async def test_pre_append_compaction_counts_injected_user_message() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     state = {"memory": "short", "oneshot": False}
     hooks = HookRegistry()
 
     @hooks.on("UserPromptSubmit", "Compact")
     async def _mem(ctx: HookContext):
-        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
+        return HookAddition(state["memory"], tag="memory", key="memory")
 
     @hooks.on("UserPromptSubmit")
     def _once(ctx: HookContext):
-        return HookAdditionalContext("ONE_SHOT") if state["oneshot"] else None
+        return HookAddition("ONE_SHOT") if state["oneshot"] else None
 
     model = FakeModelClient(
         [
@@ -544,7 +542,7 @@ async def test_runner_override_and_workspace_persistence() -> None:
         async def on_model_start(self, session_id: str, request) -> None:
             seen_events.append(f"{self._tag}:{session_id}")
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     hooks = HookRegistry()
     seen_workspaces: list[tuple[str, str]] = []
 
@@ -602,7 +600,7 @@ async def test_runner_override_and_workspace_persistence() -> None:
         ("Stop", "/ws/one"),
     ]
 
-    other_store = InMemorySessionStore()
+    other_store = MemorySessionStore()
     rebound = base_runner.override(store=other_store)
     assert isinstance(rebound.interaction, DurableInteractionChannel)
     assert rebound.interaction._store is other_store
@@ -618,7 +616,7 @@ async def test_runner_override_and_workspace_persistence() -> None:
 
 
 async def test_store_session_lock_across_runners_pause_resume_and_compact() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     channel = DurableInteractionChannel(store)
     in_model = asyncio.Event()
     proceed = asyncio.Event()
@@ -685,7 +683,7 @@ async def test_store_session_lock_across_runners_pause_resume_and_compact() -> N
         and text_content(resumed.assistant_message) == "resumed ok"
     )
 
-    q_store = InMemorySessionStore(session_lock=InProcessSessionLock(wait=True))
+    q_store = MemorySessionStore(session_lock=LocalSessionLock(wait=True))
     q_runner = AgentRunner(
         model=FakeModelClient(
             [ScriptedTurn(text="first"), ScriptedTurn(text="second")]
@@ -742,18 +740,18 @@ def test_compactor_dual_threshold_and_validation() -> None:
 
 
 async def test_tail_retention_atomic_alignment_ctx_digest_and_manual_modes() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     state = {"memory": "mem-v1"}
     compact_hook_calls: list[tuple[int, dict[str, object]]] = []
     hooks = HookRegistry()
 
     @hooks.on("UserPromptSubmit", "Compact")
     def _env(ctx: HookContext):
-        return HookAdditionalContext("ws: /app", tag="env", key="env")
+        return HookAddition("ws: /app", tag="env", key="env")
 
     @hooks.on("UserPromptSubmit", "Compact")
     def _mem(ctx: HookContext):
-        return HookAdditionalContext(state["memory"], tag="memory", key="memory")
+        return HookAddition(state["memory"], tag="memory", key="memory")
 
     @hooks.on("Compact")
     def _files(ctx: HookContext):
@@ -768,9 +766,7 @@ async def test_tail_retention_atomic_alignment_ctx_digest_and_manual_modes() -> 
             }
         )
         return (
-            HookAdditionalContext("\n".join(touched), tag="modified-files")
-            if touched
-            else None
+            HookAddition("\n".join(touched), tag="modified-files") if touched else None
         )
 
     @tool
@@ -905,7 +901,7 @@ async def test_tail_retention_atomic_alignment_ctx_digest_and_manual_modes() -> 
 
 
 async def test_truncated_summary_rejection_in_turn_backoff_and_cooldown() -> None:
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
 
     @tool
     def tick(n: int) -> str:
@@ -951,7 +947,7 @@ async def test_truncated_summary_rejection_in_turn_backoff_and_cooldown() -> Non
     assert (await store.get_latest_compaction("s-cool")) is None
 
     derived_runner = base_runner.override(system_prompt="DERIVED")
-    other_store_runner = base_runner.override(store=InMemorySessionStore())
+    other_store_runner = base_runner.override(store=MemorySessionStore())
     assert derived_runner._compact_cooldowns is base_runner._compact_cooldowns
     assert other_store_runner._compact_cooldowns is not base_runner._compact_cooldowns
 
@@ -981,7 +977,7 @@ async def test_compactor_default_window_max_input_tokens_and_request_sanitizatio
     capped_input_model._configure_base(context_window=400_000, max_input_tokens=272_000)
     assert cmp._token_limit(capped_input_model) == int(272_000 * 0.85)
 
-    store = InMemorySessionStore()
+    store = MemorySessionStore()
     await store.append_messages(
         "s-clean-req",
         [

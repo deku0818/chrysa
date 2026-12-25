@@ -3,14 +3,14 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Literal, Unpack
+from typing import Any, Literal, TypeAlias, Unpack
 
 from any_llm import AnyLLM
 from any_llm.exceptions import UnsupportedParameterError
 
-from chrysa.llm.anyllm import completion, messages, responses
+from chrysa.llm.anyllm import _completion, _messages, _responses
+from chrysa.llm.anyllm._completion import CompletionDialect, ReasoningField
 from chrysa.llm.anyllm._shared import WireMode, translate_exception
-from chrysa.llm.anyllm.completion import CompletionDialect, ReasoningField
 from chrysa.llm.base import (
     DEFAULT_MAX_TOKENS,
     BaseModelClient,
@@ -22,10 +22,7 @@ from chrysa.llm.base import (
 from chrysa.llm.catalog import ModelInfo, resolve_model_info
 from chrysa.types.messages import Message
 
-ApiMode = Literal["completion", "responses", "messages"]
-
-_GEMINI_PROVIDERS = frozenset({"gemini", "vertexai"})
-_GEMINI_MAJOR_RE = re.compile(r"(?:^|/)gemini-(\d+)", re.IGNORECASE)
+ApiMode: TypeAlias = Literal["completion", "responses", "messages"]
 
 
 class AnyLLMClient(BaseModelClient):
@@ -61,6 +58,7 @@ class AnyLLMClient(BaseModelClient):
         self.model_info: ModelInfo | None = None
         self._catalog_resolved = False
         self._configure_base(context_window=context_window, **options)
+
         self.provider = provider
         self.model = model
         self.api_mode: ApiMode = api_mode
@@ -81,11 +79,10 @@ class AnyLLMClient(BaseModelClient):
         self._default_include_thoughts = (
             not openai_compatible and provider in _GEMINI_PROVIDERS
         )
-        normalized_base = (api_base or "").rstrip("/")
         self._origin = (
             origin
             if origin is not None
-            else (provider, normalized_base, api_mode, model)
+            else (provider, (api_base or "").rstrip("/"), api_mode, model)
         )
         self._client = client or _create_client(
             provider,
@@ -146,7 +143,7 @@ class AnyLLMClient(BaseModelClient):
         self, resolved: ModelRequest, prepared: Sequence[Message]
     ) -> dict[str, Any]:
         if self.api_mode == "completion":
-            return completion.encode(
+            return _completion.encode(
                 self.model,
                 resolved,
                 prepared,
@@ -158,18 +155,20 @@ class AnyLLMClient(BaseModelClient):
                 self.model_info and self.model_info.max_tokens
             ) or DEFAULT_MAX_TOKENS
             default_max = min(catalog_max, max(1, self._context_window - 1))
-            return messages.encode(
+            return _messages.encode(
                 self.model, resolved, prepared, default_max_tokens=default_max
             )
         return self._mode.encode(self.model, resolved, prepared)
 
 
+_GEMINI_PROVIDERS = frozenset({"gemini", "vertexai"})
+_GEMINI_MAJOR_RE = re.compile(r"(?:^|/)gemini-(\d+)", re.IGNORECASE)
 _REASONING_CONTENT_PROVIDERS = frozenset({"moonshot", "dashscope", "zai"})
 
 _MODES: Mapping[ApiMode, WireMode] = {
-    "completion": completion.MODE,
-    "responses": responses.MODE,
-    "messages": messages.MODE,
+    "completion": _completion.MODE,
+    "responses": _responses.MODE,
+    "messages": _messages.MODE,
 }
 
 

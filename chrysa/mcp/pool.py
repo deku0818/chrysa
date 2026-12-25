@@ -34,13 +34,13 @@ class MCPPool:
         self._tool_arg_mappings = dict(tool_arg_mappings or {})
         self._errlog = errlog
         for cfg in servers:
-            self.add_server(cfg)
+            self.add(cfg)
 
-    def add_server(self, config: MCPServerConfig) -> None:
+    def add(self, config: MCPServerConfig) -> None:
         if config.enabled:
             self._configs[config.name] = config
 
-    async def load_server(self, config: MCPServerConfig) -> list[Tool]:
+    async def load(self, config: MCPServerConfig) -> list[Tool]:
         async with self._session(config) as session:
             raw_tools = await session.list_raw_tools()
 
@@ -53,7 +53,7 @@ class MCPPool:
 
     async def get_tools(self, names: Sequence[str] | None = None) -> list[Tool]:
         results = await asyncio.gather(
-            *(self.load_server(cfg) for cfg in self._configs.values()),
+            *(self.load(cfg) for cfg in self._configs.values()),
             return_exceptions=True,
         )
         allowed = set(names) if names is not None else None

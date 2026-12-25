@@ -191,6 +191,24 @@ def collect_session_hits(
     per_session_limit: int | None,
     snippet_chars: int,
 ) -> list[SearchHit]:
+    def _hit(
+        scope: SearchScope,
+        snippet: str,
+        created_at: float,
+        seq: int | None = None,
+        turn_seq: int | None = None,
+    ) -> SearchHit:
+        return SearchHit(
+            session_id=session.session_id,
+            scope=scope,
+            snippet=snippet,
+            session_title=session.title,
+            workspace=session.workspace,
+            seq=seq,
+            turn_seq=turn_seq,
+            created_at=created_at,
+        )
+
     hits: list[SearchHit] = []
     if (
         "title" in scopes
@@ -198,40 +216,23 @@ def collect_session_hits(
         and (snippet := build_snippet(session.title, pattern, snippet_chars))
         is not None
     ):
-        hits.append(
-            SearchHit(
-                session_id=session.session_id,
-                scope="title",
-                snippet=snippet,
-                session_title=session.title,
-                workspace=session.workspace,
-                created_at=session.updated_at,
-            )
-        )
+        hits.append(_hit("title", snippet, session.updated_at))
         if per_session_limit is not None and len(hits) >= per_session_limit:
             return hits
 
     msg_scopes = scopes & {"input", "output"}
     for entry in reversed(entries) if msg_scopes else ():
-        if entry.kind not in msg_scopes or not entry.text:
-            continue
-        snippet = build_snippet(entry.text, pattern, snippet_chars)
-        if snippet is None:
-            continue
-        hits.append(
-            SearchHit(
-                session_id=session.session_id,
-                scope=entry.kind,
-                snippet=snippet,
-                session_title=session.title,
-                workspace=session.workspace,
-                seq=entry.seq,
-                turn_seq=entry.turn_seq,
-                created_at=entry.created_at,
+        if (
+            entry.kind in msg_scopes
+            and entry.text
+            and (snippet := build_snippet(entry.text, pattern, snippet_chars))
+            is not None
+        ):
+            hits.append(
+                _hit(entry.kind, snippet, entry.created_at, entry.seq, entry.turn_seq)
             )
-        )
-        if per_session_limit is not None and len(hits) >= per_session_limit:
-            break
+            if per_session_limit is not None and len(hits) >= per_session_limit:
+                break
     return hits
 
 

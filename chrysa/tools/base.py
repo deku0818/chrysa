@@ -6,7 +6,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, get_type_hints, overload, runtime_checkable
+from typing import Any, Protocol, TypeAlias, get_type_hints, overload, runtime_checkable
 
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import BaseModel, create_model
@@ -19,7 +19,7 @@ from chrysa.types.interaction import (
 from chrysa.types.messages import ContentBlock, TextBlock, ToolSpec
 from chrysa.types.paths import workspace_temp_dir
 
-InteractionRequester = Callable[
+InteractionRequester: TypeAlias = Callable[
     [InteractionRequest], Awaitable[InteractionResponse | PauseSignal]
 ]
 
@@ -50,7 +50,7 @@ class ToolResult:
         return cls(
             content=(TextBlock(value),) if value else (),
             is_error=is_error,
-            meta=dict(meta) if meta else {},
+            meta=dict(meta or {}),
         )
 
     @classmethod
@@ -74,7 +74,7 @@ class ToolResult:
         return cls.text(json.dumps(value, ensure_ascii=False, default=str))
 
 
-ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult]]
+ToolHandler: TypeAlias = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult]]
 
 
 @dataclass(frozen=True)
@@ -101,10 +101,12 @@ class Tool:
         self, arguments: dict[str, Any], ctx: ToolContext | None = None
     ) -> ToolResult:
         call_ctx = ctx or ToolContext()
-        if self.validate_args and self.parameters:
-            err = _validate_arguments(arguments, self.parameters)
-            if err is not None:
-                return ToolResult.error(f"Invalid arguments for '{self.name}': {err}")
+        if (
+            self.validate_args
+            and self.parameters
+            and (err := _validate_arguments(arguments, self.parameters)) is not None
+        ):
+            return ToolResult.error(f"Invalid arguments for '{self.name}': {err}")
         try:
             async with asyncio.timeout(self.timeout) as cm:
                 return await self.handler(arguments, call_ctx)
@@ -154,8 +156,9 @@ def tool(
 
     def decorator(func: Callable[..., Any]) -> Tool:
         tool_name = name or func.__name__
-        raw_doc = description if description is not None else (func.__doc__ or "")
-        tool_desc = inspect.cleandoc(raw_doc) if raw_doc else ""
+        tool_desc = inspect.cleandoc(
+            description if description is not None else (func.__doc__ or "")
+        )
         ctx_param, fields = _inspect_tool_signature(func)
         schema, schema_model = _resolve_tool_schema(func.__name__, fields, args_schema)
         is_async = inspect.iscoroutinefunction(func)

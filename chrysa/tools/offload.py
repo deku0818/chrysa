@@ -15,7 +15,6 @@ from chrysa.types.paths import workspace_temp_dir
 from chrysa.types.sizing import text_size, truncate_utf8
 
 MIN_TOOL_RESULT_BYTES = 4096
-_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -58,8 +57,8 @@ class FileOffloadWriter:
         safe_call = _safe_component(ctx.tool_call_id, uuid4().hex[:8])
         filename = f"{safe_tool}_{safe_call}.txt"
         base_dir = (
-            Path(self.root_dir)
-            if self.root_dir is not None
+            self.root_dir
+            if isinstance(self.root_dir, Path)
             else ctx.temp_dir("offload")
         )
         host_path = base_dir / safe_session / filename
@@ -80,12 +79,10 @@ class ToolOffloader:
     writer: WriterSpec = field(default_factory=FileOffloadWriter)
 
     def __post_init__(self) -> None:
-        if self.max_bytes <= 0:
-            raise ValueError("max_bytes must be > 0")
+        if self.max_bytes <= 0 or self.preview_bytes <= 0:
+            raise ValueError("max_bytes and preview_bytes must be > 0")
         if self.round_max_bytes is not None and self.round_max_bytes <= 0:
             raise ValueError("round_max_bytes must be > 0 or None")
-        if self.preview_bytes <= 0:
-            raise ValueError("preview_bytes must be > 0")
         if isinstance(self.writer, (str, Path)):
             object.__setattr__(self, "writer", FileOffloadWriter(self.writer))
 
@@ -110,6 +107,7 @@ class ToolOffloader:
             b.text for b in result.content if isinstance(b, TextBlock)
         )
         call_ctx = ctx or OffloadContext(tool_name="tool", tool_call_id="")
+        assert not isinstance(self.writer, (str, Path))
         path = await _try_write(self.writer, full_text, call_ctx)
         if path is not None:
             formatted = _format_offloaded(
@@ -167,20 +165,21 @@ class ToolOffloader:
 DEFAULT_TOOL_OFFLOADER = ToolOffloader()
 
 
+_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
 async def _try_write(
-    writer: WriterSpec, content: str, ctx: OffloadContext
+    writer: OffloadWriter | OffloadFn, content: str, ctx: OffloadContext
 ) -> str | None:
-    resolved = FileOffloadWriter(writer) if isinstance(writer, (str, Path)) else writer
     try:
         raw = (
-            await resolved.write(content, ctx)
-            if isinstance(resolved, OffloadWriter)
-            else await resolved(content, ctx)
+            await writer.write(content, ctx)
+            if isinstance(writer, OffloadWriter)
+            else await writer(content, ctx)
         )
     except Exception:
         return None
-    cleaned = raw.strip() if isinstance(raw, str) else ""
-    return cleaned or None
+    return (raw.strip() or None) if isinstance(raw, str) else None
 
 
 def _write_utf8(path: Path, content: str) -> None:
