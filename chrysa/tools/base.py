@@ -5,6 +5,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, get_type_hints, overload, runtime_checkable
 
 from jsonschema import Draft202012Validator, SchemaError
@@ -16,6 +17,7 @@ from chrysa.types.interaction import (
     PauseSignal,
 )
 from chrysa.types.messages import ContentBlock, TextBlock, ToolSpec
+from chrysa.types.paths import workspace_temp_dir
 
 InteractionRequester = Callable[
     [InteractionRequest], Awaitable[InteractionResponse | PauseSignal]
@@ -26,9 +28,13 @@ InteractionRequester = Callable[
 class ToolContext:
     session_id: str = ""
     tool_call_id: str = ""
+    workspace: str = ""
     tool_args: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     request_interaction: InteractionRequester | None = None
+
+    def temp_dir(self, *parts: str) -> Path:
+        return workspace_temp_dir(self.workspace, *parts)
 
 
 @dataclass(frozen=True)

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import tempfile
 import threading
 import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 
@@ -14,18 +16,20 @@ from mcp.types import CONNECTION_CLOSED, ErrorData
 from pydantic import BaseModel, Field
 
 from chrysa import (
+    FileOffloadWriter,
     HttpServer,
     ImageBlock,
     MCPPool,
+    OffloadContext,
     StdioServer,
     TextBlock,
     ToolContext,
+    ToolOffloader,
     ToolRegistry,
     ToolResult,
     tool,
 )
 from chrysa.mcp import convert_mcp_result
-from chrysa.tools import truncate_tool_batch, truncate_tool_result
 
 
 async def test_tool_decorator_with_future_annotations_and_context() -> None:
@@ -102,59 +106,117 @@ async def test_tool_registry_sources_dedup_and_filtering() -> None:
     assert (await after_unreg[1].execute({})).content == (TextBlock("shadowed"),)
 
 
-async def test_truncation_with_overflow_sink_and_batch_budget() -> None:
-    saved: list[tuple[str, str, str, int]] = []
+async def test_tool_offloader_writers_fallback_and_batch_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    class MemorySink:
-        async def save(
-            self,
-            *,
-            tool_name: str,
-            tool_call_id: str,
-            content: str,
-            max_bytes: int,
-        ) -> str:
-            saved.append((tool_name, tool_call_id, content, max_bytes))
-            return f"Preview: {content[:20]}... saved to /tmp/overflow.txt"
+    for bad_kwargs in (
+        {"max_bytes": 0},
+        {"max_bytes": -10},
+        {"round_max_bytes": 0},
+        {"preview_bytes": 0},
+    ):
+        with pytest.raises(ValueError):
+            ToolOffloader(**bad_kwargs)  # type: ignore[arg-type]
 
-    big = ToolResult.text("x" * 200)
-    out = await truncate_tool_result(
-        big, max_bytes=120, sink=MemorySink(), tool_name="bash", tool_call_id="c9"
+    default_offloader = ToolOffloader(max_bytes=120, preview_bytes=60)
+    ctx_ws = OffloadContext(
+        tool_name="bash",
+        tool_call_id="call/9",
+        session_id="sess-1",
+        workspace="/y-codespaces/chrysa",
     )
-    assert out.meta["truncated"] is True
-    assert saved == [("bash", "c9", "x" * 200, 120)]
-    assert "/tmp/overflow.txt" in out.content[0].text  # type: ignore[union-attr]
+    payload = "\n".join(f"日志行-{i}-你好世界" for i in range(30))
+    out = await default_offloader.offload(ToolResult.text(payload), ctx=ctx_ws)
+    assert out.meta["offloaded"] is True
+    expected_file = (
+        tmp_path / "-y-codespaces-chrysa" / "offload" / "sess-1" / "bash_call_9.txt"
+    )
+    assert out.meta["offloaded_path"] == str(expected_file)
+    assert expected_file.read_text(encoding="utf-8") == payload
+    out_text = out.content[0].text  # type: ignore[union-attr]
+    assert str(expected_file) in out_text
+    assert "日志行-0-你好世界" in out_text
+    assert "日志行-29-你好世界" in out_text
 
-    # Default truncation reports bytes and remaining lines.
+    trailing_blank_out = await default_offloader.offload(
+        ToolResult.text("\n\n" + "H" * 80 + "\n" + "T" * 80 + "\n\n"),
+        ctx=OffloadContext(tool_name="bash", tool_call_id="c_blank", session_id="s1"),
+    )
+    trailing_text = trailing_blank_out.content[0].text  # type: ignore[union-attr]
+    assert "HHHH" in trailing_text and "TTTT" in trailing_text
+
+    mapped_root = tmp_path / "host_mount"
+    mapped = ToolOffloader(
+        max_bytes=100,
+        preview_bytes=40,
+        writer=FileOffloadWriter(mapped_root, visible_dir="/sandbox/offload"),
+    )
+    mapped_out = await mapped.offload(
+        ToolResult.text("Z" * 300),
+        ctx=OffloadContext(tool_name="rg", tool_call_id="c2", session_id="s2"),
+    )
+    assert mapped_out.meta["offloaded_path"] == "/sandbox/offload/s2/rg_c2.txt"
+    assert (mapped_root / "s2" / "rg_c2.txt").read_text(encoding="utf-8") == "Z" * 300
+
+    remote_calls: list[tuple[str, str, str, str]] = []
+
+    async def remote_writer(content: str, ctx: OffloadContext) -> str:
+        remote_calls.append(
+            (ctx.session_id, ctx.workspace, ctx.tool_args["user_id"], content)
+        )
+        return f"/tmp/remote/{ctx.tool_name}-{ctx.tool_call_id}.txt"
+
+    remote = ToolOffloader(max_bytes=80, preview_bytes=30, writer=remote_writer)
+    remote_out = await remote.offload(
+        ToolResult.text("R" * 200),
+        ctx=OffloadContext(
+            tool_name="bash",
+            tool_call_id="r1",
+            session_id="s-rem",
+            workspace="/workspace",
+            tool_args={"user_id": "u_42"},
+        ),
+    )
+    assert remote_calls == [("s-rem", "/workspace", "u_42", "R" * 200)]
+    assert remote_out.meta["offloaded_path"] == "/tmp/remote/bash-r1.txt"
+
+    async def broken_writer(content: str, ctx: OffloadContext) -> str:
+        raise OSError("disk full")
+
+    fallback = ToolOffloader(max_bytes=160, writer=broken_writer)
     multiline = ToolResult.text("\n".join(f"line-{i}" for i in range(60)))
-    plain = await truncate_tool_result(multiline, max_bytes=160)
+    plain = await fallback.offload(multiline)
+    assert plain.meta.get("offloaded") is None
     assert plain.meta["truncated"] is True
-    assert "lines), limit 160 bytes" in plain.content[0].text  # type: ignore[union-attr]
+    plain_text = plain.content[0].text  # type: ignore[union-attr]
+    assert "lines), limit 160 bytes]" in plain_text
+    assert len(plain_text.encode("utf-8")) <= 160
 
-    # Multimodal results (e.g. image) are skipped rather than text-truncated.
     img_res = ToolResult(
         content=(
             TextBlock("y" * 500),
             ImageBlock(source_type="base64", data="AQID", media_type="image/png"),
         )
     )
-    img_out = await truncate_tool_result(img_res, max_bytes=100)
-    assert img_out is img_res
+    assert await default_offloader.offload(img_res) is img_res
 
-    # Round fair-share budget splits round_max_bytes across oversized siblings.
-    batch = [
-        ("t1", "c1", ToolResult.text("a" * 3000)),
-        ("t2", "c2", ToolResult.text("b" * 3000)),
-        ("t3", "c3", ToolResult.text("tiny")),
-    ]
-    shrunk = await truncate_tool_batch(
-        batch, tool_max_bytes=5000, round_max_bytes=2000, min_bytes=512
+    batch_offloader = ToolOffloader(
+        max_bytes=5000,
+        round_max_bytes=2000,
+        preview_bytes=200,
+        writer=tmp_path / "batch_offload",
     )
-    assert shrunk[0].meta.get("truncated") is True
-    assert shrunk[1].meta.get("truncated") is True
-    assert shrunk[2].meta.get("truncated") is None
-    assert len(shrunk[0].content[0].text.encode("utf-8")) <= 1000  # type: ignore[union-attr]
-    assert len(shrunk[1].content[0].text.encode("utf-8")) <= 1000  # type: ignore[union-attr]
+    batch = [
+        (OffloadContext("t1", "c1", session_id="sb"), ToolResult.text("a" * 3000)),
+        (OffloadContext("t2", "c2", session_id="sb"), ToolResult.text("b" * 3000)),
+        (OffloadContext("t3", "c3", session_id="sb"), ToolResult.text("tiny")),
+    ]
+    shrunk = await batch_offloader.offload_batch(batch, min_bytes=512)
+    assert shrunk[0].meta.get("offloaded") is True
+    assert shrunk[1].meta.get("offloaded") is True
+    assert shrunk[2].meta.get("offloaded") is None
 
 
 async def test_mcp_conversion_and_pool_reconnect() -> None:

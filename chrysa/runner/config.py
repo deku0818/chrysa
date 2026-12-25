@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 from chrysa.types.events import RuntimeEvent
@@ -30,8 +31,6 @@ class RunnerConfig:
     retry_delay: float = 1.0
     retry_max_delay: float = 30.0
     max_tool_concurrency: int | None = 8
-    tool_max_bytes: int = 64_000
-    round_max_bytes: int | None = 200_000
     batch_tool_approvals: bool = False
     compact_failure_threshold: int = 3
     compact_cooldown: float = 60.0
@@ -59,11 +58,15 @@ class RunnerConfig:
 
 @dataclass(frozen=True)
 class RunContext:
-    workspace: str | None = None
+    workspace: str | Path | None = None
     tool_args: dict[str, Any] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
     inbox: Inbox | None = None
     drain_token: DrainToken | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.workspace, Path):
+            object.__setattr__(self, "workspace", str(self.workspace))
 
 
 @dataclass(frozen=True)

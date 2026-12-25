@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import pytest
 
 from chrysa import (
@@ -10,6 +13,8 @@ from chrysa import (
     PendingInteraction,
     Usage,
     UserMessage,
+    workspace_slug,
+    workspace_temp_dir,
     wrap_tag,
 )
 from chrysa.types import (
@@ -81,3 +86,20 @@ def test_usage_addition_aggregates_fields_and_nullable_total() -> None:
     assert (u1 + u_no_total).total_tokens is None
     assert (u_no_total + u1).total_tokens is None
     assert (u1 + u_no_total).input_tokens == 110
+
+
+def test_workspace_slug_and_temp_dir() -> None:
+    assert workspace_slug("") == "-default"
+    assert workspace_slug("   ") == "-default"
+    assert workspace_slug("/") == "-root"
+    assert workspace_slug("/y-codespaces/chrysa") == "-y-codespaces-chrysa"
+    assert workspace_slug("/y-codespaces/chrysa/") == "-y-codespaces-chrysa"
+    assert workspace_slug(Path("/Users/x/我的项目")) == "-Users-x-我的项目"
+    assert workspace_slug(r"C:\Users\dev\chrysa") == "C-Users-dev-chrysa"
+    assert workspace_slug(".") == workspace_slug(Path.cwd())
+
+    expected = Path(tempfile.gettempdir()) / "-y-codespaces-chrysa" / "offload" / "s1"
+    assert workspace_temp_dir("/y-codespaces/chrysa", "offload", "s1") == expected
+    assert workspace_temp_dir("", "tasks") == (
+        Path(tempfile.gettempdir()) / "-default" / "tasks"
+    )

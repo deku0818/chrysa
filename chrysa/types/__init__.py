@@ -53,6 +53,7 @@ from chrysa.types.messages import (
     text_content,
     thinking_content,
 )
+from chrysa.types.paths import workspace_slug, workspace_temp_dir
 from chrysa.types.serde import from_data, to_data
 from chrysa.types.sizing import (
     BYTES_PER_TOKEN,
@@ -132,5 +133,7 @@ __all__ = [
     "thinking_content",
     "to_data",
     "truncate_utf8",
+    "workspace_slug",
+    "workspace_temp_dir",
     "wrap_tag",
 ]

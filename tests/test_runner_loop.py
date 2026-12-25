@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,7 @@ from chrysa import (
     TextDeltaEvent,
     ToolCall,
     ToolContext,
+    ToolOffloader,
     ToolResultMessage,
     TransientModelError,
     TurnEndEvent,
@@ -911,3 +913,81 @@ async def test_output_truncation_max_continuations_cap() -> None:
         and text_content(zero_res.assistant_message) == "single-cut"
     )
     assert len(zero_model.requests) == 1
+
+
+async def test_runner_workspace_precedence_and_offloader_override(
+    tmp_path: Path,
+) -> None:
+    seen_ws: list[str] = []
+    seen_hook_tmp: list[str] = []
+    store = InMemorySessionStore()
+    hooks = HookRegistry()
+    hooks.register(
+        "UserPromptSubmit",
+        lambda ctx: seen_hook_tmp.append(ctx.temp_dir("hooks").parent.name) or None,
+    )
+
+    @tool
+    async def dump_ws(ctx: ToolContext) -> str:
+        seen_ws.append(ctx.workspace)
+        return "B" * 300
+
+    base = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(tool_calls=(ToolCall(id="c1", name="dump_ws"),)),
+                ScriptedTurn(text="t1"),
+                ScriptedTurn(tool_calls=(ToolCall(id="c2", name="dump_ws"),)),
+                ScriptedTurn(text="t2"),
+                ScriptedTurn(tool_calls=(ToolCall(id="c3", name="dump_ws"),)),
+                ScriptedTurn(text="t3"),
+                ScriptedTurn(tool_calls=(ToolCall(id="c4", name="dump_ws"),)),
+                ScriptedTurn(text="t4"),
+            ]
+        ),
+        workspace=Path("/repos/default"),
+        store=store,
+        hooks=hooks,
+        tools=[dump_ws],
+        offloader=ToolOffloader(max_bytes=120, preview_bytes=40, writer=tmp_path),
+    )
+
+    await base.run_to_completion("s-default", "go")
+    rec_default = await store.get_session("s-default")
+    assert rec_default is not None and rec_default.workspace == "/repos/default"
+
+    await base.run_to_completion(
+        "s-custom", "go", context=RunContext(workspace="/repos/custom")
+    )
+    await base.run_to_completion("s-custom", "follow-up")
+    rec_custom = await store.get_session("s-custom")
+    assert rec_custom is not None and rec_custom.workspace == "/repos/custom"
+
+    raw_view = base.override(workspace="/repos/worktree", offloader=None)
+    await raw_view.run_to_completion("s-wt", "raw")
+    wt_msgs = [s.message for s in await store.get_messages("s-wt")]
+    tool_msgs = [m for m in wt_msgs if isinstance(m, ToolResultMessage)]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].meta.get("offloaded") is None
+    assert text_content(tool_msgs[0]) == "B" * 300
+
+    cleared = base.override(workspace=None)
+    assert cleared.workspace == ""
+
+    assert seen_ws == [
+        "/repos/default",
+        "/repos/custom",
+        "/repos/custom",
+        "/repos/worktree",
+    ]
+    assert seen_hook_tmp == [
+        "-repos-default",
+        "-repos-custom",
+        "-repos-custom",
+        "-repos-worktree",
+    ]
+
+    block_hooks = HookRegistry()
+    block_hooks.register("UserPromptSubmit", lambda ctx: HookBlock("blocked"))
+    await base.override(hooks=block_hooks).run_to_completion("s-never", "blocked")
+    assert await store.get_session("s-never") is None

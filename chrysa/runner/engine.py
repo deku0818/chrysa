@@ -6,6 +6,7 @@ import random
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
 from chrysa.compact.base import BaseCompactor
@@ -45,8 +46,8 @@ from chrysa.stores.base import (
 )
 from chrysa.stores.memory import InMemorySessionStore
 from chrysa.tools.base import Tool, ToolProvider, ToolResult
+from chrysa.tools.offload import DEFAULT_TOOL_OFFLOADER, OffloadContext, ToolOffloader
 from chrysa.tools.registry import ToolRegistry
-from chrysa.tools.truncation import OverflowSink, truncate_tool_batch
 from chrysa.types._sentinel import UNSET, Unset, resolve_unset
 from chrysa.types.events import (
     CompactedEvent,
@@ -96,7 +97,7 @@ _MAX_COOLDOWN_ENTRIES = 1024
 
 class AgentRunner:
     """Stateless async agent facade composing pluggable model, store, tools,
-    hooks, authorizer, interaction channel, compactor, overflow sink, and observer.
+    hooks, authorizer, interaction channel, compactor, tool offloader, and observer.
     """
 
     def __init__(
@@ -104,18 +105,20 @@ class AgentRunner:
         model: BaseModelClient,
         *,
         system_prompt: str | None = None,
+        workspace: str | Path | None = None,
         tools: ToolSource = (),
         store: BaseSessionStore | None = None,
         compactor: BaseCompactor | None = None,
         hooks: HookRegistry | None = None,
         authorizer: ToolAuthorizer | None = None,
         interaction: InteractionSpec = None,
-        overflow_sink: OverflowSink | None = None,
+        offloader: ToolOffloader | None = DEFAULT_TOOL_OFFLOADER,
         observer: ObserverSpec = None,
         config: RunnerConfig | None = None,
     ) -> None:
         self.model = model
         self.system_prompt = system_prompt
+        self.workspace: str = str(workspace) if workspace is not None else ""
         self.tools: ToolRegistry = _normalize_tools(tools)
         self.store: BaseSessionStore = store or InMemorySessionStore()
         self.compactor = compactor
@@ -125,7 +128,7 @@ class AgentRunner:
         self.interaction: InteractionChannel | None = _resolve_interaction(
             interaction, self.store
         )
-        self.overflow_sink = overflow_sink
+        self.offloader = offloader
         self.observer: RunObserver = _normalize_observer(observer)
         self.config: RunnerConfig = config or RunnerConfig()
         self._compact_cooldowns = _CompactCooldownTracker()
@@ -135,13 +138,14 @@ class AgentRunner:
         *,
         model: BaseModelClient | Unset = UNSET,
         system_prompt: str | Unset | None = UNSET,
+        workspace: str | Path | Unset | None = UNSET,
         tools: ToolSource | Unset = UNSET,
         store: BaseSessionStore | Unset = UNSET,
         compactor: BaseCompactor | Unset | None = UNSET,
         hooks: HookRegistry | Unset = UNSET,
         authorizer: ToolAuthorizer | Unset = UNSET,
         interaction: InteractionSpec | Unset = UNSET,
-        overflow_sink: OverflowSink | Unset | None = UNSET,
+        offloader: ToolOffloader | Unset | None = UNSET,
         observer: ObserverSpec | Unset = UNSET,
         config: RunnerConfig | Unset = UNSET,
     ) -> AgentRunner:
@@ -150,13 +154,14 @@ class AgentRunner:
         derived = AgentRunner(
             resolve_unset(model, self.model),
             system_prompt=resolve_unset(system_prompt, self.system_prompt),
+            workspace=resolve_unset(workspace, self.workspace or None),
             tools=resolve_unset(tools, self.tools),
             store=resolved_store,
             compactor=resolve_unset(compactor, self.compactor),
             hooks=resolve_unset(hooks, self.hooks),
             authorizer=resolve_unset(authorizer, self.authorizer),
             interaction=resolve_unset(interaction, self._interaction_spec),
-            overflow_sink=resolve_unset(overflow_sink, self.overflow_sink),
+            offloader=resolve_unset(offloader, self.offloader),
             observer=resolve_unset(observer, self.observer),
             config=resolve_unset(config, self.config),
         )
@@ -178,12 +183,12 @@ class AgentRunner:
                 self.store, session_id
             ):
                 session = await self.store.get_session(session_id)
-            workspace = _resolve_workspace(session, ctx)
+            workspace = _resolve_workspace(session, ctx, self.workspace)
             turn = _SessionTurn(self, session_id, workspace, ctx)
             if session is None:
                 await self.hooks.dispatch_collect(turn.hook_ctx("SessionStart"))
             if user_input is None:
-                await _sync_workspace(self.store, session, ctx)
+                await _sync_workspace(self.store, session, ctx, self.workspace)
             async for ev in turn.run(user_input):
                 yield ev
             async for ev in self._drain_queued_turns(turn):
@@ -251,7 +256,7 @@ class AgentRunner:
 
     async def _open_turn(self, session_id: str, ctx: RunContext) -> _SessionTurn:
         session = await self.store.get_session(session_id)
-        workspace = await _sync_workspace(self.store, session, ctx)
+        workspace = await _sync_workspace(self.store, session, ctx, self.workspace)
         return _SessionTurn(self, session_id, workspace, ctx)
 
     async def _drain_queued_turns(
@@ -340,7 +345,9 @@ class _SessionTurn:
             else candidate_msg
         )
         persisted = (*leading, final_msg)
-        await self._append(persisted, workspace=self.ctx.workspace)
+        await self._append(
+            persisted, workspace=_persist_workspace(self.ctx, self.workspace)
+        )
         yield await self.emit(
             TurnStartEvent(
                 session_id=self.session_id,
@@ -669,16 +676,17 @@ class _SessionTurn:
     ) -> AsyncIterator[RuntimeEvent]:
         if not completed:
             return
-        cfg = self.runner.config
-        truncated = await truncate_tool_batch(
-            [(call.name, call.id, result) for call, result in completed],
-            tool_max_bytes=cfg.tool_max_bytes,
-            round_max_bytes=cfg.round_max_bytes,
-            sink=self.runner.overflow_sink,
+        offloader = self.runner.offloader
+        processed = (
+            [result for _, result in completed]
+            if offloader is None
+            else await offloader.offload_batch(
+                [(self._offload_ctx(call), result) for call, result in completed]
+            )
         )
         results = [
             to_result_message(call, result)
-            for (call, _), result in zip(completed, truncated, strict=True)
+            for (call, _), result in zip(completed, processed, strict=True)
         ]
         await self._append(results)
         for (call, _), msg in zip(completed, results, strict=True):
@@ -686,6 +694,16 @@ class _SessionTurn:
             yield await self.emit(
                 ToolCallEndEvent(tool_call_id=call.id, tool_name=call.name, result=msg)
             )
+
+    def _offload_ctx(self, call: ToolCall) -> OffloadContext:
+        return OffloadContext(
+            tool_name=call.name,
+            tool_call_id=call.id,
+            session_id=self.session_id,
+            workspace=self.workspace,
+            tool_args=dict(self.ctx.tool_args),
+            state=self.ctx.state,
+        )
 
     async def emit(self, event: RuntimeEvent) -> RuntimeEvent:
         if isinstance(event, CompactedEvent):
@@ -1057,16 +1075,20 @@ async def _recover_stale_state(store: BaseSessionStore, session_id: str) -> bool
 
 
 async def _sync_workspace(
-    store: BaseSessionStore, session: SessionRecord | None, ctx: RunContext
+    store: BaseSessionStore,
+    session: SessionRecord | None,
+    ctx: RunContext,
+    default_workspace: str = "",
 ) -> str:
-    workspace = _resolve_workspace(session, ctx)
-    if (
-        session is not None
-        and ctx.workspace is not None
-        and ctx.workspace != session.workspace
-    ):
-        await store.upsert_session(replace(session, workspace=ctx.workspace))
+    workspace = _resolve_workspace(session, ctx, default_workspace)
+    target_ws = _persist_workspace(ctx, workspace)
+    if session is not None and target_ws is not None and target_ws != session.workspace:
+        await store.upsert_session(replace(session, workspace=target_ws))
     return workspace
+
+
+def _persist_workspace(ctx: RunContext, workspace: str) -> str | None:
+    return str(ctx.workspace) if ctx.workspace is not None else (workspace or None)
 
 
 def _normalize_tools(tools: ToolSource) -> ToolRegistry:
@@ -1100,10 +1122,16 @@ def _resolve_interaction(
     return spec
 
 
-def _resolve_workspace(session: SessionRecord | None, ctx: RunContext) -> str:
+def _resolve_workspace(
+    session: SessionRecord | None,
+    ctx: RunContext,
+    default_workspace: str = "",
+) -> str:
     if ctx.workspace is not None:
-        return ctx.workspace
-    return session.workspace if session is not None else ""
+        return str(ctx.workspace)
+    if session is not None and session.workspace:
+        return session.workspace
+    return default_workspace
 
 
 def _normalize_user_input(

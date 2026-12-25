@@ -291,6 +291,7 @@ class ToolBatchExecution:
         return ToolContext(
             session_id=self.turn.session_id,
             tool_call_id=call.id,
+            workspace=self.turn.workspace,
             tool_args=dict(self.turn.ctx.tool_args),
             state=self.turn.ctx.state,
             request_interaction=request_interaction,

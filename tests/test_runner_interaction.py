@@ -21,12 +21,14 @@ from chrysa import (
     NullObserver,
     PauseSignal,
     PendingInteraction,
+    RunContext,
     RunnerConfig,
     RunPausedEvent,
     SqliteSessionStore,
     ToolCall,
     ToolCallStartEvent,
     ToolContext,
+    ToolOffloader,
     ToolResultMessage,
     TurnEndEvent,
     text_content,
@@ -344,14 +346,16 @@ async def test_deny_authorizer_skips_execution() -> None:
     assert text_content(res.assistant_message) == "understood"
 
 
-async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
+async def test_resume_notifies_observer_and_offloads_large_answer(
+    tmp_path: Path,
+) -> None:
     ended: list[str] = []
 
     class _Obs(NullObserver):
         async def on_tool_end(
             self, session_id: str, call: ToolCall, result: ToolResultMessage
         ) -> None:
-            ended.append(f"{call.id}:{result.meta.get('truncated', False)}")
+            ended.append(f"{call.id}:{result.meta.get('offloaded', False)}")
 
     store = InMemorySessionStore()
 
@@ -381,7 +385,7 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
         tools=[ask_user],
         interaction="durable",
         observer=_Obs(),
-        config=RunnerConfig(tool_max_bytes=120),
+        offloader=ToolOffloader(max_bytes=120, preview_bytes=40, writer=tmp_path),
     )
     r1 = await runner.run_to_completion("t-res-obs", "ask me")
     assert r1.paused is not None
@@ -398,6 +402,8 @@ async def test_resume_notifies_observer_and_truncates_large_answer() -> None:
         )
     ]
     assert ended == ["c_ask:True"]
+    saved = tmp_path / "t-res-obs" / "ask_user_c_ask.txt"
+    assert saved.read_text(encoding="utf-8") == "A" * 500
 
 
 async def test_inprocess_rejection_single_stops_and_mixed_continues() -> None:
@@ -887,3 +893,54 @@ async def test_max_tool_concurrency_excludes_approval_and_orders_start_events() 
                     interaction_id=ev.pending.interaction_id, decision="approve"
                 )
             )
+
+
+async def test_resume_restores_persisted_workspace_into_tool_context() -> None:
+    seen: list[tuple[str, str, str]] = []
+    store = InMemorySessionStore()
+
+    class _Auth:
+        async def authorize(self, call: ToolCall, ctx: ToolContext):
+            seen.append(("auth", ctx.workspace, ctx.temp_dir("tasks").name))
+            return Ask(InteractionRequest(kind="tool_approval"))
+
+    @tool
+    async def bash(cmd: str, ctx: ToolContext) -> str:
+        seen.append(("tool", ctx.workspace, ctx.temp_dir("tasks").parent.name))
+        return f"{ctx.workspace}:{cmd}"
+
+    runner = AgentRunner(
+        model=FakeModelClient(
+            [
+                ScriptedTurn(
+                    tool_calls=(
+                        ToolCall(id="c1", name="bash", arguments={"cmd": "pytest"}),
+                    )
+                ),
+                ScriptedTurn(text="done"),
+            ]
+        ),
+        store=store,
+        tools=[bash],
+        authorizer=_Auth(),
+        interaction="durable",
+    )
+    paused = await runner.run_to_completion(
+        "s-ws-res", "run tests", context=RunContext(workspace=Path("/repos/demo"))
+    )
+    assert paused.paused is not None
+
+    resumed = await runner.resume_to_completion(
+        "s-ws-res",
+        paused.paused.interaction_id,
+        InteractionResponse(
+            interaction_id=paused.paused.interaction_id, decision="approve"
+        ),
+    )
+    assert (
+        resumed.assistant_message and text_content(resumed.assistant_message) == "done"
+    )
+    assert seen == [
+        ("auth", "/repos/demo", "tasks"),
+        ("tool", "/repos/demo", "-repos-demo"),
+    ]
