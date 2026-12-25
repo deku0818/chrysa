@@ -18,8 +18,11 @@ from any_llm.exceptions import (
     UnsupportedParameterError,
     UpstreamProviderError,
 )
+from pydantic import BaseModel
 
 from chrysa import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_TOKENS,
     AnyLLMClient,
     AssistantMessage,
     AuthenticationError,
@@ -1171,3 +1174,476 @@ async def test_model_options_defaults_and_with_options_sharing_client() -> None:
     assert stub.calls[1]["extra_headers"] == {"X-Derived": "2", "X-Req": "3"}
     with pytest.raises(TypeError):
         base.with_options(unknown_option=1)  # type: ignore[call-arg]
+
+
+class _StructuredAnswer(BaseModel):
+    answer: str
+
+
+async def test_anyllm_catalog_resolution_and_max_tokens_contract() -> None:
+    stub = _StubAnyLLM()
+
+    auto_client = AnyLLMClient("openai", "gpt-5.4", client=stub)  # type: ignore[arg-type]
+    await auto_client.prepare()
+    assert auto_client.model_info is not None
+    assert auto_client.context_window == 1_050_000
+    assert auto_client.max_input_tokens == 922_000
+    assert auto_client.options.max_tokens is None
+
+    unknown_client = AnyLLMClient(
+        "openai", "totally-private-unknown-model", client=stub
+    )  # type: ignore[arg-type]
+    await unknown_client.prepare()
+    assert unknown_client.model_info is None
+    assert unknown_client.context_window == DEFAULT_CONTEXT_WINDOW
+    assert unknown_client.max_input_tokens is None
+
+    pinned_client = AnyLLMClient(
+        "openai",
+        "ep-2026-proxy",
+        catalog_model="deepseek-reasoner",
+        client=stub,  # type: ignore[arg-type]
+    )
+    await pinned_client.prepare()
+    assert pinned_client.model_info is not None
+    assert pinned_client.context_window == 128_000
+
+    override_client = AnyLLMClient(
+        "openai", "gpt-5.4", context_window=65_536, client=stub
+    )  # type: ignore[arg-type]
+    await override_client.prepare()
+    assert override_client.model_info is None
+    assert override_client.context_window == 65_536
+    assert override_client.max_input_tokens is None
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        AnyLLMClient("openai", "ep-1", catalog_model="  ", client=stub)  # type: ignore[arg-type]
+
+    bad_pinned = AnyLLMClient(
+        "openai",
+        "ep-1",
+        catalog_model="nonexistent-catalog-id",
+        client=stub,  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="not found"):
+        await bad_pinned.prepare()
+
+
+async def test_max_tokens_wire_behavior_across_modes() -> None:
+    comp_chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="ok",
+                        tool_calls=None,
+                        extra_content=None,
+                    ),
+                )
+            ],
+            usage=None,
+        )
+    ]
+    comp_stub = _StubAnyLLM(chunks=comp_chunks)
+    comp_client = AnyLLMClient("openai", "gpt-5.4", client=comp_stub)  # type: ignore[arg-type]
+    await comp_client.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert comp_stub.calls[0]["max_tokens"] is None
+
+    resp_chunks = [
+        SimpleNamespace(type="response.output_text.delta", delta="ok"),
+        SimpleNamespace(
+            type="response.completed", response=SimpleNamespace(usage=None)
+        ),
+    ]
+    resp_stub = _StubAnyLLM(chunks=resp_chunks)
+    resp_client = AnyLLMClient(
+        "openai", "gpt-5.4", api_mode="responses", client=resp_stub
+    )  # type: ignore[arg-type]
+    await resp_client.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert resp_stub.calls[0]["max_output_tokens"] is None
+    assert "reasoning.encrypted_content" in resp_stub.calls[0]["include"]
+
+    msg_events = [
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="text"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text="ok"),
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=None,
+        ),
+    ]
+    msg_stub = _StubAnyLLM(chunks=msg_events)
+    known_msg = AnyLLMClient(
+        "anthropic", "claude-sonnet-4-6", api_mode="messages", client=msg_stub
+    )  # type: ignore[arg-type]
+    await known_msg.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert msg_stub.calls[0]["max_tokens"] == 128_000
+
+    unknown_msg_stub = _StubAnyLLM(chunks=msg_events)
+    unknown_msg = AnyLLMClient(
+        "anthropic",
+        "totally-private-unknown-proxy",
+        api_mode="messages",
+        client=unknown_msg_stub,  # type: ignore[arg-type]
+    )
+    await unknown_msg.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert unknown_msg_stub.calls[0]["max_tokens"] == DEFAULT_MAX_TOKENS
+
+
+async def test_multimodal_tool_result_relocation_vs_gemini3_native() -> None:
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="seen",
+                        tool_calls=None,
+                        extra_content=None,
+                    ),
+                )
+            ],
+            usage=None,
+        )
+    ]
+    history = (
+        UserMessage.from_content("inspect files"),
+        AssistantMessage(
+            tool_calls=(
+                ToolCall(id="tc_img", name="read_image", arguments={"path": "a.png"}),
+                ToolCall(id="tc_txt", name="read_text", arguments={"path": "b.txt"}),
+            )
+        ),
+        ToolResultMessage(
+            tool_call_id="tc_img",
+            tool_name="read_image",
+            content=(
+                TextBlock(" screenshot "),
+                ImageBlock(data="QUJD", media_type="image/png", source_type="base64"),
+            ),
+        ),
+        ToolResultMessage.from_content("tc_txt", "read_text", "plain text body"),
+    )
+
+    oai_stub = _StubAnyLLM(chunks=chunks)
+    oai_client = AnyLLMClient("openai", "gpt-5.4", client=oai_stub)  # type: ignore[arg-type]
+    await oai_client.complete(ModelRequest(messages=history))
+    wire = oai_stub.calls[0]["messages"]
+    assert [m["role"] for m in wire] == ["user", "assistant", "tool", "tool", "user"]
+    assert wire[2] == {
+        "role": "tool",
+        "tool_call_id": "tc_img",
+        "content": " screenshot ",
+    }
+    assert wire[3] == {
+        "role": "tool",
+        "tool_call_id": "tc_txt",
+        "content": "plain text body",
+    }
+    assert isinstance(wire[4]["content"], list)
+    assert any(p.get("type") == "image_url" for p in wire[4]["content"])
+
+    g25_stub = _StubAnyLLM(chunks=chunks)
+    g25_client = AnyLLMClient("gemini", "gemini-2.5-pro", client=g25_stub)  # type: ignore[arg-type]
+    await g25_client.complete(ModelRequest(messages=history))
+    assert [m["role"] for m in g25_stub.calls[0]["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+    ]
+    assert g25_stub.calls[0]["thinking_config"] == {"include_thoughts": True}
+
+    g3_stub = _StubAnyLLM(chunks=chunks)
+    g3_client = AnyLLMClient("gemini", "gemini-3.1-pro-preview", client=g3_stub)  # type: ignore[arg-type]
+    await g3_client.complete(ModelRequest(messages=history))
+    g3_wire = g3_stub.calls[0]["messages"]
+    assert [m["role"] for m in g3_wire] == ["user", "assistant", "tool", "tool"]
+    assert isinstance(g3_wire[2]["content"], list)
+    assert any(p.get("type") == "image_url" for p in g3_wire[2]["content"])
+
+    url_history = (
+        UserMessage.from_content("url image"),
+        AssistantMessage(tool_calls=(ToolCall(id="tc_u", name="snap"),)),
+        ToolResultMessage(
+            tool_call_id="tc_u",
+            tool_name="snap",
+            content=(ImageBlock(data="https://example.com/a.png", source_type="url"),),
+        ),
+    )
+    g3_url_stub = _StubAnyLLM(chunks=chunks)
+    g3_url_client = AnyLLMClient("gemini", "gemini-3.1-pro-preview", client=g3_url_stub)  # type: ignore[arg-type]
+    await g3_url_client.complete(ModelRequest(messages=url_history))
+    g3_url_wire = g3_url_stub.calls[0]["messages"]
+    assert [m["role"] for m in g3_url_wire] == ["user", "assistant", "tool", "user"]
+    assert g3_url_wire[2]["content"] == "(see attached media)"
+
+
+async def test_gemini_search_annotations_and_reasoning_replay_dialects() -> None:
+    search_chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="Grounded answer",
+                        annotations=[
+                            {
+                                "type": "url_citation",
+                                "url_citation": {
+                                    "url": "https://example.com/doc",
+                                    "title": "Example Doc",
+                                },
+                            }
+                        ],
+                        tool_calls=None,
+                        extra_content=None,
+                    ),
+                )
+            ],
+            usage=SimpleNamespace(
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+                server_tool_use=SimpleNamespace(web_search_requests=1),
+            ),
+        )
+    ]
+    g_stub = _StubAnyLLM(chunks=search_chunks)
+    g_client = AnyLLMClient(
+        "gemini", "gemini-2.5-pro", builtin_search=True, client=g_stub
+    )  # type: ignore[arg-type]
+    events = [
+        ev
+        async for ev in g_client.stream(
+            ModelRequest(messages=(UserMessage.from_content("news"),))
+        )
+    ]
+    assert g_stub.calls[0]["tools"] == [{"google_search": {}}]
+    starts = [e for e in events if isinstance(e, SearchStartEvent)]
+    ends = [e for e in events if isinstance(e, SearchEndEvent)]
+    assert len(starts) == 1 and starts[0].query == ""
+    assert len(ends) == 1 and ends[0].sources == (
+        {"title": "Example Doc", "url": "https://example.com/doc"},
+    )
+    completed = next(e.message for e in events if isinstance(e, ModelCompletedEvent))
+    assert any(isinstance(b, ServerToolUseBlock) for b in completed.content)
+    assert any(isinstance(b, ServerToolResultBlock) for b in completed.content)
+
+    plain_chunk = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    delta=SimpleNamespace(
+                        reasoning=None,
+                        content="done",
+                        tool_calls=None,
+                        extra_content=None,
+                    ),
+                )
+            ],
+            usage=None,
+        )
+    ]
+    or_stub = _StubAnyLLM(chunks=plain_chunk)
+    or_client = AnyLLMClient(
+        "openrouter", "anthropic/claude-sonnet-4.6", client=or_stub
+    )  # type: ignore[arg-type]
+    prior = AssistantMessage(
+        content=(ThinkingBlock(text="step-by-step"), TextBlock("let me check")),
+        origin=or_client.origin,
+    )
+    await or_client.complete(
+        ModelRequest(
+            messages=(
+                UserMessage.from_content("q"),
+                prior,
+                UserMessage.from_content("next"),
+            )
+        )
+    )
+    assert or_stub.calls[0]["messages"][1]["reasoning"] == "step-by-step"
+
+    zai_stub = _StubAnyLLM(chunks=plain_chunk)
+    zai_client = AnyLLMClient("zai", "glm-5", client=zai_stub)  # type: ignore[arg-type]
+    zai_prior = AssistantMessage(
+        content=(ThinkingBlock(text="glm-thought"), TextBlock("ok")),
+        origin=zai_client.origin,
+    )
+    await zai_client.complete(
+        ModelRequest(
+            messages=(
+                UserMessage.from_content("q"),
+                zai_prior,
+                UserMessage.from_content("next"),
+            )
+        )
+    )
+    assert zai_stub.calls[0]["messages"][1]["reasoning_content"] == "glm-thought"
+
+    kimi_stub = _StubAnyLLM(chunks=plain_chunk)
+    kimi_client = AnyLLMClient("moonshot", "kimi-k2.5", client=kimi_stub)  # type: ignore[arg-type]
+    kimi_prior = AssistantMessage(
+        tool_calls=(ToolCall(id="c1", name="fn"),),
+        origin=kimi_client.origin,
+    )
+    await kimi_client.complete(
+        ModelRequest(
+            messages=(
+                UserMessage.from_content("q"),
+                kimi_prior,
+                ToolResultMessage.from_content("c1", "fn", "res"),
+            )
+        )
+    )
+    assert kimi_stub.calls[0]["messages"][1]["reasoning_content"] == " "
+
+
+async def test_messages_reasoning_bridge_and_stop_reasons() -> None:
+    ok_events = [
+        SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="text"),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text='{"answer":"42"}'),
+        ),
+        SimpleNamespace(type="content_block_stop", index=0),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="refusal"),
+            usage=None,
+        ),
+    ]
+    stub46 = _StubAnyLLM(chunks=ok_events)
+    c46 = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet-4-6",
+        api_mode="messages",
+        temperature=0.5,
+        reasoning_effort="high",
+        builtin_search=True,
+        provider_options={"top_p": 0.9},
+        client=stub46,  # type: ignore[arg-type]
+    )
+    msg = await c46.complete(
+        ModelRequest(
+            messages=(UserMessage.from_content("hi"),),
+            response_format={"type": "json_schema", "schema": {"type": "object"}},
+        )
+    )
+    call46 = stub46.calls[0]
+    assert call46["thinking"] == {"type": "adaptive"}
+    assert call46["temperature"] is None
+    assert "top_p" not in call46
+    assert call46["output_format"] == {
+        "format": {"type": "json_schema", "schema": {"type": "object"}},
+        "effort": "high",
+    }
+    assert call46["tools"] == [{"type": "web_search_20250305", "name": "web_search"}]
+    assert msg.finish_reason == "content_filter"
+
+    stub_none = _StubAnyLLM(chunks=ok_events)
+    c_none = AnyLLMClient(
+        "anthropic",
+        "claude-sonnet-4-6",
+        api_mode="messages",
+        temperature=0.3,
+        reasoning_effort="none",
+        client=stub_none,  # type: ignore[arg-type]
+    )
+    await c_none.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+    assert stub_none.calls[0]["thinking"] == {"type": "disabled"}
+    assert stub_none.calls[0]["temperature"] == 0.3
+
+    overflow_events = [
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="model_context_window_exceeded"),
+            usage=None,
+        )
+    ]
+    stub_err = _StubAnyLLM(chunks=overflow_events)
+    c_err = AnyLLMClient(
+        "anthropic", "claude-sonnet-4-6", api_mode="messages", client=stub_err
+    )  # type: ignore[arg-type]
+    with pytest.raises(PromptTooLongError):
+        await c_err.complete(ModelRequest(messages=(UserMessage.from_content("hi"),)))
+
+
+async def test_responses_structured_non_streaming_and_builtin_search() -> None:
+    class _NonStreamStub(_StubAnyLLM):
+        async def aresponses(self, **kwargs):
+            self.calls.append(kwargs)
+            assert kwargs["stream"] is False
+            return SimpleNamespace(
+                status="completed",
+                output=[
+                    SimpleNamespace(
+                        type="reasoning",
+                        id="rs_1",
+                        summary=[],
+                        encrypted_content="enc_data",
+                    ),
+                    SimpleNamespace(
+                        type="message",
+                        content=[
+                            SimpleNamespace(
+                                type="output_text",
+                                text='{"answer":"ok"}',
+                                annotations=[],
+                            )
+                        ],
+                    ),
+                ],
+                usage=SimpleNamespace(
+                    input_tokens=12, output_tokens=6, total_tokens=18
+                ),
+            )
+
+    stub = _NonStreamStub()
+    client = AnyLLMClient(
+        "openai",
+        "gpt-5.4",
+        api_mode="responses",
+        builtin_search=True,
+        client=stub,  # type: ignore[arg-type]
+    )
+    reply = await client.complete(
+        ModelRequest(
+            messages=(UserMessage.from_content("give json"),),
+            response_format=_StructuredAnswer,
+        )
+    )
+    assert stub.calls[0]["tools"] == [{"type": "web_search"}]
+    assert text_content(reply) == '{"answer":"ok"}'
+    assert reply.provider_extra["responses_reasoning"][0]["encrypted_content"] == (
+        "enc_data"
+    )
+    assert reply.usage == Usage(input_tokens=12, output_tokens=6, total_tokens=18)
+
+    forced_req = client.resolve_request(
+        ModelRequest(
+            messages=(UserMessage.from_content("forced"),),
+            tool_choice="required",
+        )
+    )
+    assert forced_req.builtin_tools == ()

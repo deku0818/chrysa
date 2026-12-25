@@ -274,6 +274,7 @@ class _LoopState:
     compact_due: bool = True
     last_assistant: AssistantMessage | None = None
     tool_truncation_reminder: str | None = None
+    continuations: int = 0
     retries: int = 0
     malformed_retried: bool = False
     overflow_retried: bool = False
@@ -482,6 +483,7 @@ class _SessionTurn:
                 continue
 
             state.tool_truncation_reminder = None
+            state.continuations = 0
 
             if any(_is_malformed_call(call) for call in completed.tool_calls):
                 if not state.malformed_retried:
@@ -546,7 +548,10 @@ class _SessionTurn:
         ):
             return
         model_context = await self.runner.store.get_model_context(self.session_id)
-        if not model_context.tail or not compactor.should_compact(
+        if not model_context.tail:
+            return
+        await self.runner.model.prepare()
+        if not compactor.should_compact(
             model_context, model=self.runner.model, pending=pending, force=force
         ):
             return
@@ -841,6 +846,16 @@ class _SessionTurn:
 
         state.tool_truncation_reminder = None
         state.last_assistant = completed
+        if state.continuations >= cfg.max_continuations:
+            await self._append([completed])
+            yield await self.emit(
+                OutputTruncatedEvent(message=completed, max_tokens=limit)
+            )
+            self.status = "completed"
+            yield await self.emit(self.turn_end(completed))
+            return
+
+        state.continuations += 1
         continue_msg = UserMessage.synthetic(
             wrap_tag(REMINDER_TAG, _render_limit_prompt(cfg.continue_prompt, limit))
         )

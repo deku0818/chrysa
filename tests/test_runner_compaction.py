@@ -24,6 +24,7 @@ from chrysa import (
     InteractionRequest,
     InteractionResponse,
     ModelCompletedEvent,
+    ModelRequest,
     NullObserver,
     PromptTooLongError,
     RunContext,
@@ -966,3 +967,48 @@ async def test_truncated_summary_rejection_in_turn_backoff_and_cooldown() -> Non
     assert manual is not None
     r5 = await derived_runner.run_to_completion("s-cool", "u5")
     assert text_content(r5.assistant_message) == "turn5 after manual compact"
+
+
+async def test_compactor_default_window_max_input_tokens_and_request_sanitization() -> (
+    None
+):
+    cmp = Compactor()
+    default_model = FakeModelClient([])
+    assert default_model.context_window == 200_000
+    assert cmp._token_limit(default_model) == 170_000
+
+    capped_input_model = FakeModelClient([], context_window=400_000)
+    capped_input_model._configure_base(context_window=400_000, max_input_tokens=272_000)
+    assert cmp._token_limit(capped_input_model) == int(272_000 * 0.85)
+
+    store = InMemorySessionStore()
+    await store.append_messages(
+        "s-clean-req",
+        [
+            UserMessage.from_content("hello"),
+            AssistantMessage.from_content(
+                "world", usage=Usage(input_tokens=80, output_tokens=10)
+            ),
+        ],
+    )
+    ctx = await store.get_model_context("s-clean-req")
+    summary_model = FakeModelClient(
+        [ScriptedTurn(text="Condensed summary.")], context_window=100
+    )
+    rec = await Compactor(keep_recent_tokens=0).compact(
+        ctx,
+        model=summary_model,
+        base_request=ModelRequest(
+            messages=(),
+            system_prompt="keep-prefix",
+            tool_choice="required",
+            response_format={"type": "json_object"},
+        ),
+        force=True,
+        keep_recent=False,
+    )
+    assert rec is not None
+    sent = summary_model.requests[0]
+    assert sent.system_prompt == "keep-prefix"
+    assert sent.tool_choice is None
+    assert sent.response_format is None

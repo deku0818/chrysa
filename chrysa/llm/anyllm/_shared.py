@@ -228,20 +228,17 @@ def extract_sources(items: Any) -> tuple[dict[str, str], ...]:
     seen: set[str] = set()
     sources: list[dict[str, str]] = []
     for item in items:
-        raw_url = (
-            item.get("url") if isinstance(item, dict) else getattr(item, "url", None)
-        )
-        url_str = str(raw_url or "").strip()
+        target = _field(item, "url_citation") or item
+        url_str = str(_field(target, "url") or "").strip()
         if not url_str or url_str in seen:
             continue
         seen.add(url_str)
-        title = (
-            item.get("title")
-            if isinstance(item, dict)
-            else getattr(item, "title", None)
-        )
-        sources.append({"title": str(title or ""), "url": url_str})
+        sources.append({"title": str(_field(target, "title") or ""), "url": url_str})
     return tuple(sources)
+
+
+def _field(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
 def request_options(request: ModelRequest) -> dict[str, Any]:

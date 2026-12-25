@@ -135,7 +135,12 @@ class Compactor(BaseCompactor):
         for attempt in range(self.overflow_retries + 1):
             try:
                 reply = await model.complete(
-                    replace(base_request, messages=(*work, prompt_msg))
+                    replace(
+                        base_request,
+                        messages=(*work, prompt_msg),
+                        tool_choice=None,
+                        response_format=None,
+                    )
                 )
                 break
             except PromptTooLongError:
@@ -170,28 +175,28 @@ class Compactor(BaseCompactor):
             usage=reply.usage,
         )
 
-    def _require_window(self, model: BaseModelClient) -> int:
-        if model.context_window is None or model.context_window <= 0:
-            raise ValueError("model.context_window must be set to use Compactor")
-        return model.context_window
-
     def _token_limit(self, model: BaseModelClient) -> int:
-        window = self._require_window(model)
+        window = model.context_window
         reserve = max(self.reserve_tokens, model.options.max_tokens or 0)
         reserve_cap = (
             max(int(window * _MIN_TRIGGER_WINDOW_FRACTION), window - reserve)
             if reserve > 0
             else window
         )
-        return max(1, min(int(window * self.threshold), reserve_cap))
+        limit = min(int(window * self.threshold), reserve_cap)
+        if model.max_input_tokens is not None:
+            limit = min(limit, int(model.max_input_tokens * self.threshold))
+        return max(1, limit)
 
     def _effective_keep_tokens(
         self, model: BaseModelClient, *, keep_recent: bool
     ) -> int:
         if not keep_recent or self.keep_recent_tokens <= 0:
             return 0
-        window = self._require_window(model)
-        return min(self.keep_recent_tokens, int(window * _MAX_KEEP_WINDOW_FRACTION))
+        return min(
+            self.keep_recent_tokens,
+            int(model.context_window * _MAX_KEEP_WINDOW_FRACTION),
+        )
 
     def _select_cut_group(
         self,
@@ -229,7 +234,7 @@ class Compactor(BaseCompactor):
                 cut_idx = len(groups) - 1
             elif len(groups) >= 2 and _kept_suffix_tokens(
                 context, groups, len(groups) - 1, total_tokens
-            ) <= int(self._require_window(model) * _MIN_TRIGGER_WINDOW_FRACTION):
+            ) <= int(model.context_window * _MIN_TRIGGER_WINDOW_FRACTION):
                 cut_idx = len(groups) - 1
 
         if not force and (cut_idx == 0 or not _has_assistant(groups[:cut_idx])):

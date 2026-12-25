@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator, Sequence
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Any
 
 from any_llm import AnyLLM
+from any_llm.utils.structured_output import is_structured_output_type
 
 from chrysa.llm.anyllm._shared import (
     PendingCall,
@@ -58,6 +60,9 @@ def encode(
     options = request_options(request)
     if request.reasoning_effort and request.reasoning_effort != "auto":
         options.setdefault("reasoning", {"effort": request.reasoning_effort})
+    options["include"] = list(
+        dict.fromkeys([*(options.get("include") or ()), "reasoning.encrypted_content"])
+    )
     return dict(
         model=model,
         input_data=_encode_messages(messages),
@@ -67,13 +72,40 @@ def encode(
         max_output_tokens=request.max_tokens,
         temperature=request.temperature,
         response_format=request.response_format,
-        stream=True,
+        stream=not is_structured_output_type(request.response_format),
         **options,
     )
 
 
 async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
-    return await client.aresponses(**kwargs)
+    result = await client.aresponses(**kwargs)
+    if kwargs.get("stream", True):
+        return result
+    return _wrap_non_stream_response(result)
+
+
+async def _wrap_non_stream_response(response: Any) -> AsyncIterator[Any]:
+    emitted_text = False
+    for item in getattr(response, "output", None) or ():
+        yield SimpleNamespace(type="response.output_item.added", item=item)
+        if getattr(item, "type", "") == "message":
+            for part in getattr(item, "content", None) or ():
+                if text := getattr(part, "text", ""):
+                    emitted_text = True
+                    yield SimpleNamespace(
+                        type="response.output_text.delta", delta=str(text)
+                    )
+        yield SimpleNamespace(type="response.output_item.done", item=item)
+
+    if not emitted_text and (output_text := getattr(response, "output_text", "")):
+        yield SimpleNamespace(type="response.output_text.delta", delta=str(output_text))
+
+    terminal = (
+        "response.incomplete"
+        if getattr(response, "status", "") == "incomplete"
+        else "response.completed"
+    )
+    yield SimpleNamespace(type=terminal, response=response)
 
 
 def decode(

@@ -860,3 +860,54 @@ async def test_inbox_queue_preserved_on_pause_stop_drain_and_error() -> None:
         == "Turn 1 done right before drain"
     )
     assert [m.id for m in inbox_drain.queued] == [q_drain.id]
+
+
+async def test_output_truncation_max_continuations_cap() -> None:
+    with pytest.raises(ValueError, match="max_continuations"):
+        RunnerConfig(max_continuations=-1)
+
+    store = InMemorySessionStore()
+    model = FakeModelClient(
+        [
+            ScriptedTurn(text="seg-1", finish_reason="length"),
+            ScriptedTurn(text="seg-2", finish_reason="length"),
+            ScriptedTurn(text="seg-3", finish_reason="length"),
+            ScriptedTurn(text="seg-4-never-called", finish_reason="stop"),
+        ]
+    )
+    runner = AgentRunner(
+        model=model,
+        store=store,
+        config=RunnerConfig(max_continuations=2),
+    )
+    res = await runner.run_to_completion("t-cap", "long essay")
+    trunc_events = [e for e in res.events if isinstance(e, OutputTruncatedEvent)]
+    assert [text_content(e.message) for e in trunc_events] == [
+        "seg-1",
+        "seg-2",
+        "seg-3",
+    ]
+    assert res.assistant_message and text_content(res.assistant_message) == "seg-3"
+    assert len(model.requests) == 3
+
+    stored = [s.message for s in await store.get_messages("t-cap")]
+    assert isinstance(stored[-1], AssistantMessage)
+    assert text_content(stored[-1]) == "seg-3"
+
+    zero_store = InMemorySessionStore()
+    zero_model = FakeModelClient(
+        [
+            ScriptedTurn(text="single-cut", finish_reason="length"),
+            ScriptedTurn(text="unreachable", finish_reason="stop"),
+        ]
+    )
+    zero_res = await AgentRunner(
+        model=zero_model,
+        store=zero_store,
+        config=RunnerConfig(max_continuations=0),
+    ).run_to_completion("t-zero-cont", "short")
+    assert (
+        zero_res.assistant_message
+        and text_content(zero_res.assistant_message) == "single-cut"
+    )
+    assert len(zero_model.requests) == 1

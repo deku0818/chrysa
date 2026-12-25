@@ -26,6 +26,9 @@ from chrysa.types.messages import (
 
 T = TypeVar("T")
 
+DEFAULT_CONTEXT_WINDOW = 200_000
+DEFAULT_MAX_TOKENS = 8_192
+
 
 class ModelError(Exception):
     def __init__(self, message: str, *, code: str = "") -> None:
@@ -63,6 +66,7 @@ class ModelOptionKwargs(TypedDict, total=False):
     reasoning_effort: str | None
     cache_control: Mapping[str, Any] | None
     builtin_tools: Sequence[Mapping[str, Any]]
+    builtin_search: bool
     extra_body: Mapping[str, Any] | None
     extra_headers: Mapping[str, str] | None
     provider_options: Mapping[str, Any] | None
@@ -74,6 +78,7 @@ class ModelRequest:
     system_prompt: str | None = None
     tools: tuple[ToolSpec, ...] = ()
     builtin_tools: tuple[dict[str, Any], ...] = ()
+    builtin_search: bool = False
     tool_choice: str | dict[str, Any] | None = None
     max_tokens: int | None = None
     temperature: float | None = None
@@ -92,6 +97,7 @@ class ModelOptions:
     reasoning_effort: str | None = None
     cache_control: dict[str, Any] | None = None
     builtin_tools: tuple[dict[str, Any], ...] = ()
+    builtin_search: bool = False
     extra_body: dict[str, Any] = field(default_factory=dict)
     extra_headers: dict[str, str] = field(default_factory=dict)
     provider_options: dict[str, Any] = field(default_factory=dict)
@@ -118,6 +124,7 @@ class ModelOptions:
         return replace(
             request,
             builtin_tools=request.builtin_tools or self.builtin_tools,
+            builtin_search=request.builtin_search or self.builtin_search,
             max_tokens=_pick(request.max_tokens, self.max_tokens),
             temperature=_pick(request.temperature, self.temperature),
             reasoning_effort=_pick(request.reasoning_effort, self.reasoning_effort),
@@ -152,7 +159,8 @@ class BaseModelClient(ABC):
     endpoints.
     """
 
-    _context_window: int | None = None
+    _context_window: int = DEFAULT_CONTEXT_WINDOW
+    _max_input_tokens: int | None = None
     _options: ModelOptions = ModelOptions()
 
     @property
@@ -161,8 +169,12 @@ class BaseModelClient(ABC):
         """Stable tuple identifying the provider/model source for reasoning replay isolation."""
 
     @property
-    def context_window(self) -> int | None:
+    def context_window(self) -> int:
         return self._context_window
+
+    @property
+    def max_input_tokens(self) -> int | None:
+        return self._max_input_tokens
 
     @property
     def options(self) -> ModelOptions:
@@ -185,6 +197,9 @@ class BaseModelClient(ABC):
     def prepare_messages(self, messages: Sequence[Message]) -> list[Message]:
         return strip_foreign_reasoning(messages, self.origin)
 
+    async def prepare(self, *, max_tokens: int | None = None) -> None:
+        return None
+
     @abstractmethod
     def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]: ...
 
@@ -206,15 +221,33 @@ class BaseModelClient(ABC):
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
+    def _set_limits(
+        self,
+        context_window: int | None = None,
+        max_input_tokens: int | None = None,
+    ) -> None:
+        if context_window is not None and context_window <= 0:
+            raise ValueError("context_window must be > 0")
+        if max_input_tokens is not None and max_input_tokens <= 0:
+            raise ValueError("max_input_tokens must be > 0")
+        window = (
+            context_window if context_window is not None else DEFAULT_CONTEXT_WINDOW
+        )
+        self._context_window = window
+        self._max_input_tokens = (
+            max_input_tokens
+            if max_input_tokens is not None and max_input_tokens < window
+            else None
+        )
+
     def _configure_base(
         self,
         *,
         context_window: int | None = None,
+        max_input_tokens: int | None = None,
         **options: Unpack[ModelOptionKwargs],
     ) -> None:
-        if context_window is not None and context_window <= 0:
-            raise ValueError("context_window must be > 0")
-        self._context_window = context_window
+        self._set_limits(context_window, max_input_tokens)
         self._options = ModelOptions.from_kwargs(**options)
 
 

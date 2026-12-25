@@ -26,6 +26,7 @@ DEFAULT_TOOL_TRUNCATION_PROMPT = (
 class RunnerConfig:
     max_iterations: int = 500
     max_retries: int = 3
+    max_continuations: int = 3
     retry_delay: float = 1.0
     retry_max_delay: float = 30.0
     max_tool_concurrency: int | None = 8
@@ -42,6 +43,8 @@ class RunnerConfig:
             raise ValueError("max_iterations must be > 0")
         if self.max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if self.max_continuations < 0:
+            raise ValueError("max_continuations must be >= 0")
         if self.retry_delay < 0:
             raise ValueError("retry_delay must be >= 0")
         if self.retry_max_delay < 0:

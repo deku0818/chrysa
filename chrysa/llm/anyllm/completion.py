@@ -25,6 +25,7 @@ from chrysa.llm.anyllm._shared import (
 from chrysa.llm.base import ModelCompletedEvent, ModelRequest, ModelStreamEvent
 from chrysa.types.events import (
     SearchEndEvent,
+    SearchStartEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ToolCallGeneratingEvent,
@@ -46,6 +47,7 @@ from chrysa.types.messages import (
     Usage,
     UserMessage,
     blocks_text,
+    has_media,
     thinking_content,
 )
 
@@ -63,6 +65,7 @@ _DETAIL_IDENTITY = ("id", "index", "format", "signature")
 class CompletionDialect:
     reasoning_field: ReasoningField = "reasoning"
     require_reasoning_content: bool = False
+    native_tool_media: bool = False
 
 
 DEFAULT_DIALECT = CompletionDialect()
@@ -74,10 +77,13 @@ def encode(
     messages: Sequence[Message],
     *,
     dialect: CompletionDialect = DEFAULT_DIALECT,
+    default_include_thoughts: bool = False,
 ) -> dict[str, Any]:
     options = request_options(request)
     if request.reasoning_effort is not None:
         options["reasoning_effort"] = request.reasoning_effort
+    elif default_include_thoughts and "thinking_config" not in options:
+        options["thinking_config"] = {"include_thoughts": True}
     return dict(
         model=model,
         messages=_encode_messages(request, messages, dialect),
@@ -109,11 +115,61 @@ def _encode_messages(
 ) -> WireMessages:
     system = system_content(request)
     wire: WireMessages = [{"role": "system", "content": system}] if system else []
+    pending_attachments: list[ContentBlock] = []
+
     for msg in messages:
+        if not isinstance(msg, ToolResultMessage) and pending_attachments:
+            wire.append(
+                {"role": "user", "content": _encode_blocks(pending_attachments)}
+            )
+            pending_attachments = []
+
+        if isinstance(msg, ToolResultMessage) and _should_relocate_tool_media(
+            msg, dialect
+        ):
+            wire.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id,
+                    "content": blocks_text(msg.content) or "(see attached media)",
+                }
+            )
+            pending_attachments.extend(_tool_media_attachment_blocks(msg))
+            continue
+
         if (entry := _encode_message(msg, dialect)) is not None:
             wire.append(entry)
+
+    if pending_attachments:
+        wire.append({"role": "user", "content": _encode_blocks(pending_attachments)})
+
     apply_tail_cache_control(wire, request.cache_control)
     return wire
+
+
+def _should_relocate_tool_media(
+    msg: ToolResultMessage, dialect: CompletionDialect
+) -> bool:
+    if not has_media(msg.content):
+        return False
+    return not dialect.native_tool_media or any(
+        isinstance(b, ImageBlock | DocumentBlock) and b.source_type != "base64"
+        for b in msg.content
+    )
+
+
+def _tool_media_attachment_blocks(msg: ToolResultMessage) -> list[ContentBlock]:
+    label = (
+        f"{msg.tool_name} ({msg.tool_call_id})" if msg.tool_name else msg.tool_call_id
+    )
+    return [
+        TextBlock(f"[Media returned by tool {label}]"),
+        *(
+            b
+            for b in msg.content
+            if isinstance(b, TextBlock | ImageBlock | DocumentBlock)
+        ),
+    ]
 
 
 def _encode_message(msg: Message, dialect: CompletionDialect) -> dict[str, Any] | None:
@@ -162,10 +218,7 @@ def _encode_assistant(
     if has_details:
         entry["reasoning_details"] = details
     if reasoning_text:
-        if dialect.reasoning_field == "reasoning_content":
-            entry["reasoning_content"] = reasoning_text
-        else:
-            entry["reasoning"] = {"content": reasoning_text}
+        entry[dialect.reasoning_field] = reasoning_text
     elif needs_placeholder:
         entry["reasoning_content"] = " "
 
@@ -225,12 +278,17 @@ class _CompletionDecoder:
         self.id_to_idx: dict[str, int] = {}
         self.provider_extra: dict[str, Any] = {}
         self.server_blocks: list[ContentBlock] = []
+        self.annotations: list[Any] = []
+        self.web_search_requests = 0
         self.finish_reason = ""
         self.usage: Usage | None = None
 
     def feed(self, chunk: Any) -> Iterator[ModelStreamEvent]:
         if (raw_usage := getattr(chunk, "usage", None)) is not None:
             self.usage = extract_usage(raw_usage)
+            stu = getattr(raw_usage, "server_tool_use", None)
+            if reqs := int(getattr(stu, "web_search_requests", None) or 0):
+                self.web_search_requests = max(self.web_search_requests, reqs)
             yield UsageEvent(usage=self.usage)
         choices = getattr(chunk, "choices", None) or ()
         if not choices:
@@ -242,6 +300,21 @@ class _CompletionDecoder:
             yield from self._feed_delta(delta)
 
     def finish(self) -> Iterator[ModelStreamEvent]:
+        if not self.server_blocks and (
+            self.annotations or self.web_search_requests > 0
+        ):
+            sources = extract_sources(self.annotations)
+            call_id = "gemini_web_search"
+            yield SearchStartEvent(call_id=call_id, query="")
+            yield SearchEndEvent(call_id=call_id, sources=sources)
+            self.server_blocks.extend(
+                (
+                    ServerToolUseBlock(id=call_id, name="web_search", input={}),
+                    ServerToolResultBlock(
+                        tool_use_id=call_id, name="web_search", sources=sources
+                    ),
+                )
+            )
         if self.detail_items:
             self.provider_extra["reasoning_details"] = _merge_reasoning_details(
                 self.detail_items
@@ -300,6 +373,9 @@ class _CompletionDecoder:
         if content := getattr(delta, "content", None):
             self.text_parts.append(content)
             yield TextDeltaEvent(delta=content)
+
+        if annotations := getattr(delta, "annotations", None):
+            self.annotations.extend(annotations)
 
         delta_extra = getattr(delta, "extra_content", None)
         if isinstance(delta_extra, dict) and delta_extra:

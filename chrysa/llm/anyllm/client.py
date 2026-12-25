@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
-from functools import partial
+import re
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Literal, Unpack
 
 from any_llm import AnyLLM
@@ -11,14 +12,20 @@ from chrysa.llm.anyllm import completion, messages, responses
 from chrysa.llm.anyllm._shared import WireMode, translate_exception
 from chrysa.llm.anyllm.completion import CompletionDialect, ReasoningField
 from chrysa.llm.base import (
+    DEFAULT_MAX_TOKENS,
     BaseModelClient,
     ModelError,
     ModelOptionKwargs,
     ModelRequest,
     ModelStreamEvent,
 )
+from chrysa.llm.catalog import ModelInfo, resolve_model_info
+from chrysa.types.messages import Message
 
 ApiMode = Literal["completion", "responses", "messages"]
+
+_GEMINI_PROVIDERS = frozenset({"gemini", "vertexai"})
+_GEMINI_MAJOR_RE = re.compile(r"(?:^|/)gemini-(\d+)", re.IGNORECASE)
 
 
 class AnyLLMClient(BaseModelClient):
@@ -38,29 +45,41 @@ class AnyLLMClient(BaseModelClient):
         api_mode: ApiMode = "completion",
         openai_compatible: bool = False,
         context_window: int | None = None,
+        catalog_model: str | None = None,
         max_retries: int | None = None,
         origin: tuple[str, ...] | None = None,
         reasoning_field: ReasoningField | None = None,
-        require_reasoning_content: bool = False,
+        require_reasoning_content: bool | None = None,
         client: AnyLLM | None = None,
         client_kwargs: dict[str, Any] | None = None,
         **options: Unpack[ModelOptionKwargs],
     ) -> None:
+        if catalog_model is not None and not catalog_model.strip():
+            raise ValueError("catalog_model must not be empty")
+        self._explicit_context_window = context_window
+        self.catalog_model = catalog_model
+        self.model_info: ModelInfo | None = None
+        self._catalog_resolved = False
         self._configure_base(context_window=context_window, **options)
         self.provider = provider
         self.model = model
         self.api_mode: ApiMode = api_mode
         self._mode = _MODES[api_mode]
-        dialect = CompletionDialect(
+        self._dialect = CompletionDialect(
             reasoning_field=_resolve_reasoning_field(
                 provider, openai_compatible, reasoning_field
             ),
-            require_reasoning_content=require_reasoning_content,
+            require_reasoning_content=(
+                (provider == "moonshot")
+                if require_reasoning_content is None
+                else require_reasoning_content
+            ),
+            native_tool_media=_supports_native_tool_media(
+                provider, openai_compatible, model
+            ),
         )
-        self._encode = (
-            partial(completion.encode, dialect=dialect)
-            if api_mode == "completion"
-            else self._mode.encode
+        self._default_include_thoughts = (
+            not openai_compatible and provider in _GEMINI_PROVIDERS
         )
         normalized_base = (api_base or "").rstrip("/")
         self._origin = (
@@ -81,10 +100,39 @@ class AnyLLMClient(BaseModelClient):
     def origin(self) -> tuple[str, ...]:
         return self._origin
 
+    def resolve_request(self, request: ModelRequest) -> ModelRequest:
+        resolved = super().resolve_request(request)
+        if resolved.builtin_search and resolved.tool_choice is None:
+            search_tool = _builtin_search_tool(self.provider, self.api_mode)
+            if search_tool is not None and search_tool not in resolved.builtin_tools:
+                return replace(
+                    resolved, builtin_tools=(*resolved.builtin_tools, search_tool)
+                )
+        return resolved
+
+    async def prepare(self, *, max_tokens: int | None = None) -> None:
+        effective_max = (
+            max_tokens if max_tokens is not None else self._options.max_tokens
+        )
+        needs = (
+            self.catalog_model is not None
+            or self._explicit_context_window is None
+            or (self.api_mode == "messages" and effective_max is None)
+        )
+        if self._catalog_resolved or not needs:
+            return
+        self.model_info = info = await resolve_model_info(
+            self.model, provider=self.provider, catalog_model=self.catalog_model
+        )
+        self._catalog_resolved = True
+        if self._explicit_context_window is None and info is not None:
+            self._set_limits(info.context_window, info.max_input_tokens)
+
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         resolved = self.resolve_request(request)
+        await self.prepare(max_tokens=resolved.max_tokens)
         prepared = self.prepare_messages(resolved.messages)
-        kwargs = self._encode(self.model, resolved, prepared)
+        kwargs = self._encode_request(resolved, prepared)
         try:
             raw_stream = await self._mode.send(self._client, kwargs)
             async for event in self._mode.decode(raw_stream, self._origin):
@@ -94,8 +142,29 @@ class AnyLLMClient(BaseModelClient):
         except Exception as exc:
             raise translate_exception(exc) from exc
 
+    def _encode_request(
+        self, resolved: ModelRequest, prepared: Sequence[Message]
+    ) -> dict[str, Any]:
+        if self.api_mode == "completion":
+            return completion.encode(
+                self.model,
+                resolved,
+                prepared,
+                dialect=self._dialect,
+                default_include_thoughts=self._default_include_thoughts,
+            )
+        if self.api_mode == "messages":
+            catalog_max = (
+                self.model_info and self.model_info.max_tokens
+            ) or DEFAULT_MAX_TOKENS
+            default_max = min(catalog_max, max(1, self._context_window - 1))
+            return messages.encode(
+                self.model, resolved, prepared, default_max_tokens=default_max
+            )
+        return self._mode.encode(self.model, resolved, prepared)
 
-_REASONING_CONTENT_PROVIDERS = frozenset({"moonshot", "dashscope"})
+
+_REASONING_CONTENT_PROVIDERS = frozenset({"moonshot", "dashscope", "zai"})
 
 _MODES: Mapping[ApiMode, WireMode] = {
     "completion": completion.MODE,
@@ -114,6 +183,25 @@ def _resolve_reasoning_field(
     if openai_compatible or provider in _REASONING_CONTENT_PROVIDERS:
         return "reasoning_content"
     return "reasoning"
+
+
+def _supports_native_tool_media(
+    provider: str, openai_compatible: bool, model: str
+) -> bool:
+    if openai_compatible or provider not in _GEMINI_PROVIDERS:
+        return False
+    match = _GEMINI_MAJOR_RE.search(model)
+    return bool(match and int(match.group(1)) >= 3)
+
+
+def _builtin_search_tool(provider: str, api_mode: ApiMode) -> dict[str, Any] | None:
+    if api_mode == "responses":
+        return {"type": "web_search"}
+    if api_mode == "messages" or provider == "anthropic":
+        return {"type": "web_search_20250305", "name": "web_search"}
+    if provider in _GEMINI_PROVIDERS:
+        return {"google_search": {}}
+    return None
 
 
 def _create_client(

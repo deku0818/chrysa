@@ -1,5 +1,7 @@
 from chrysa.llm.anyllm import AnyLLMClient, ApiMode
 from chrysa.llm.base import (
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_MAX_TOKENS,
     AuthenticationError,
     BaseModelClient,
     ModelCompletedEvent,
@@ -14,14 +16,18 @@ from chrysa.llm.base import (
     TransientModelError,
     strip_foreign_reasoning,
 )
+from chrysa.llm.catalog import ModelInfo, resolve_model_info, search_models
 
 __all__ = [
+    "DEFAULT_CONTEXT_WINDOW",
+    "DEFAULT_MAX_TOKENS",
     "AnyLLMClient",
     "ApiMode",
     "AuthenticationError",
     "BaseModelClient",
     "ModelCompletedEvent",
     "ModelError",
+    "ModelInfo",
     "ModelOptionKwargs",
     "ModelOptions",
     "ModelRequest",
@@ -30,5 +36,7 @@ __all__ = [
     "RateLimitError",
     "ToolSpec",
     "TransientModelError",
+    "resolve_model_info",
+    "search_models",
     "strip_foreign_reasoning",
 ]

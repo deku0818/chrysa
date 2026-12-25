@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
 from any_llm import AnyLLM
+from any_llm.utils.structured_output import normalize_output_config
 
 from chrysa.llm.anyllm._shared import (
     WireMessages,
@@ -19,7 +20,13 @@ from chrysa.llm.anyllm._shared import (
     system_content,
     tools_wire,
 )
-from chrysa.llm.base import ModelCompletedEvent, ModelRequest, ModelStreamEvent
+from chrysa.llm.base import (
+    DEFAULT_MAX_TOKENS,
+    ModelCompletedEvent,
+    ModelRequest,
+    ModelStreamEvent,
+    PromptTooLongError,
+)
 from chrysa.types.events import (
     SearchEndEvent,
     SearchStartEvent,
@@ -47,8 +54,11 @@ from chrysa.types.messages import (
     has_media,
 )
 
-_DEFAULT_MAX_TOKENS = 8192
-_FINISH_REASONS = {"max_tokens": "length", "tool_use": "tool_calls"}
+_FINISH_REASONS = {
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "refusal": "content_filter",
+}
 _USAGE_FIELDS = (
     ("input_tokens", "raw_input"),
     ("output_tokens", "output"),
@@ -58,22 +68,69 @@ _USAGE_FIELDS = (
 
 
 def encode(
-    model: str, request: ModelRequest, messages: Sequence[Message]
+    model: str,
+    request: ModelRequest,
+    messages: Sequence[Message],
+    *,
+    default_max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any]:
+    options = request_options(request)
+    max_tokens = request.max_tokens or default_max_tokens
+    output_format = request.response_format
+
+    if "thinking" not in options and request.reasoning_effort is not None:
+        output_format = _apply_reasoning_effort(
+            request.reasoning_effort,
+            output_format=output_format,
+            options=options,
+        )
+
+    thinking_cfg = options.get("thinking")
+    thinking_active = isinstance(thinking_cfg, Mapping) and thinking_cfg.get(
+        "type"
+    ) not in (None, "disabled")
+    if thinking_active:
+        options.pop("top_p", None)
+        options.pop("top_k", None)
+
     return dict(
         model=model,
         messages=_encode_messages(request, messages),
-        max_tokens=request.max_tokens or _DEFAULT_MAX_TOKENS,
+        max_tokens=max_tokens,
         system=system_content(request),
         tools=tools_wire(request, _encode_tool),
         tool_choice=(
             request.tool_choice if isinstance(request.tool_choice, dict) else None
         ),
-        temperature=request.temperature,
-        output_format=request.response_format,
+        temperature=None if thinking_active else request.temperature,
+        output_format=output_format,
         stream=True,
-        **request_options(request),
+        **options,
     )
+
+
+def _apply_reasoning_effort(
+    effort: str,
+    *,
+    output_format: dict[str, Any] | type[Any] | None,
+    options: dict[str, Any],
+) -> dict[str, Any] | type[Any] | None:
+    if effort == "none":
+        options["thinking"] = {"type": "disabled"}
+        return output_format
+    if not effort or effort == "auto":
+        return output_format
+
+    options["thinking"] = {"type": "adaptive"}
+    if output_format is None:
+        return {"effort": effort}
+    if isinstance(output_format, dict):
+        return {**normalize_output_config(output_format), "effort": effort}
+    options["output_config"] = {
+        **dict(options.get("output_config") or {}),
+        "effort": effort,
+    }
+    return output_format
 
 
 async def send(client: AnyLLM, kwargs: dict[str, Any]) -> AsyncIterator[Any]:
@@ -301,6 +358,11 @@ class _MessagesDecoder:
             if stop_reason := getattr(
                 getattr(event, "delta", None), "stop_reason", None
             ):
+                if stop_reason == "model_context_window_exceeded":
+                    raise PromptTooLongError(
+                        "Anthropic response stopped with model_context_window_exceeded",
+                        code="context_length_exceeded",
+                    )
                 self.finish_reason = _FINISH_REASONS.get(stop_reason, "stop")
             if (raw_usage := getattr(event, "usage", None)) is not None:
                 self.usage_acc.update(raw_usage)
